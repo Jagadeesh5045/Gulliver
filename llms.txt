@@ -25,6 +25,8 @@ real table (DuckDB, BigQuery, Snowflake or Postgres), especially when you do not
 | `gulliver_check` | `gulliver check table --unique id ...` / `gulliver check NAME` / `gulliver check --all` | data quality in one scan; define once in gulliver.toml [checks.<name>]; opt-in `--samples N` adds separately gated, guarded examples (status `fail` if a check fails) |
 | `gulliver_top` | `gulliver top --json` | find the repeated queries that cost the most, with priced same-rows fixes |
 | `gulliver_review` | `gulliver review --models DIR --base origin/main --json` | before opening a PR: new lint, breaking changes, downstream impact and cost delta of the changed models (`block` = do not merge) |
+| `gulliver_migration_lint` | `gulliver lint --migrations PATH... --json` | lint DDL / a migration before it runs: locks, table rewrites, dropped or renamed columns (GM001-GM012), ranked by table size with a connection |
+| `gulliver_test` | `gulliver test MODEL.sql --given events.csv --expect out.csv --json` | unit-test a model on fixture rows in a private in-memory DuckDB (`fail` = rows differ); `--generate DIR` writes starting fixtures |
 | `gulliver_inspect` with `sensitive: true` | `gulliver inspect [table] --sensitive [--scan N] --json` | find columns that hold personal data or secrets, and the policy for each (mask, hash, deny) |
 | `gulliver_fix` with `verify: true` | `gulliver fix "SQL" --verify --json` | test each rewrite on generated edge-case data; read `changes[].verified_on_generated_data` and `counterexample`; a `dropped` change is a Gulliver bug |
 | `gulliver_status` (see `caller`) | `gulliver spend --by agent\|day\|table` | see your own spend and limits; humans get spend per agent, day or table |

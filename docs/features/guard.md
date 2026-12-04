@@ -69,6 +69,9 @@ several source columns (`country || ssn`, a `UNION`, a whole row) gets the stric
 (`deny` > `mask` > `hash` > `last4` > `warn` > `allow`), so an `allow` on one source never loosens another. An
 output alias that happens to be a policy key can make the action stricter, never looser.
 
+Your own value patterns (`[policy.patterns.<name>]`) and a column deny list (`deny_columns`) are described in
+[custom-patterns.md](custom-patterns.md).
+
 ## Commands
 
 ```bash

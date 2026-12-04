@@ -37,9 +37,11 @@ from sqlglot.dialects.dialect import Dialect
 from sqlglot.errors import SqlglotError
 from sqlglot.tokens import Token, TokenType
 
+from . import migrations as migration_rules
 from .config import ConfigError, find_config_file, read_config_file, table_section
 from .lineage import BLOCK_RE, COMMENT_RE, CONFIG_RE, EXPR_RE, REF_RE, SOURCE_RE, THIS_RE
 from .lint import RULES, SEVERITY_ORDER, Finding, lint
+from .migrations import RULES as MIGRATION_RULES
 from .sqlsafety import SYNTAX_ERROR_NEXT_STEP, classify, parse_error_reason
 
 META_RULES = {"GV900": "parse-error", "GV901": "unused-ignore"}
@@ -50,7 +52,7 @@ DIALECTS = ("duckdb", "postgres", "bigquery", "snowflake")
 
 
 def rule_name(rule: str) -> str:
-    return RULES.get(rule) or META_RULES.get(rule) or rule
+    return RULES.get(rule) or META_RULES.get(rule) or MIGRATION_RULES.get(rule) or rule
 
 
 # -- [lint] config ----------------------------------------------------------------------------------
@@ -63,14 +65,17 @@ class LintConfig:
     dialect: str | None = None
     warn_unused_ignores: bool = False
     baseline: str | None = None   # path of the baseline file (made relative to gulliver.toml by load_lint_config)
+    migrations: str = "auto"      # GM rules on DDL: "auto" (migration files only, at most warn), "on" or "off"
 
     def as_dict(self) -> dict[str, Any]:
         return {"disable": sorted(self.disable), "severity": dict(self.severity), "fail_on": self.fail_on,
                 "exclude": list(self.exclude), "dialect": self.dialect,
-                "warn_unused_ignores": self.warn_unused_ignores, "baseline": self.baseline}
+                "warn_unused_ignores": self.warn_unused_ignores, "baseline": self.baseline,
+                "migrations": self.migrations}
 
 
-_LINT_KEYS = {"disable", "severity", "fail_on", "exclude", "dialect", "warn_unused_ignores", "baseline"}
+_LINT_KEYS = {"disable", "severity", "fail_on", "exclude", "dialect", "warn_unused_ignores", "baseline",
+              "migrations"}
 
 
 def _rule_id(token: str) -> str | None:
@@ -84,7 +89,9 @@ def _rule_id(token: str) -> str | None:
     if re.fullmatch(r"(?i)GV\d+", t):
         rid = t.upper()
         return rid if rid in RULES or rid in META_RULES else None
-    by_name = {name: rid for rid, name in {**RULES, **META_RULES}.items()}
+    if re.fullmatch(r"(?i)GM\d+", t):  # migration rules (migrations.py)
+        return t.upper() if t.upper() in MIGRATION_RULES else None
+    by_name = {name: rid for rid, name in {**RULES, **META_RULES, **MIGRATION_RULES}.items()}
     return by_name.get(t.lower())
 
 
@@ -129,10 +136,15 @@ def lint_config_from_mapping(data: dict[str, Any], base_dir: Path | None = None)
         # relative to gulliver.toml, so the same setting works from any folder
         if base_dir is not None and not Path(baseline).is_absolute():
             baseline = str(base_dir / baseline)
+    try:
+        migrations_mode = migration_rules.mode_from(data.get("migrations", "auto"))
+    except ValueError as exc:
+        raise ConfigError(f"[lint] {exc}") from exc
     return LintConfig(disable=frozenset(rules(data.get("disable"), "disable")), severity=severity, fail_on=fail_on,
                       exclude=tuple(str(e) for e in exclude),
                       dialect=str(dialect).lower() if dialect else None,
-                      warn_unused_ignores=bool(data.get("warn_unused_ignores", False)), baseline=baseline)
+                      warn_unused_ignores=bool(data.get("warn_unused_ignores", False)), baseline=baseline,
+                      migrations=migrations_mode)
 
 
 def load_lint_config(config_path: str | os.PathLike[str] | None = None) -> LintConfig:
@@ -494,7 +506,7 @@ def parse_directives(lines: _Lines, code_spans: list[tuple[int, int]] = ()) -> l
                 if _looks_like_rule(word, first=n == 0):
                     invalid = f"unknown rule '{word}' (run `gulliver rules` for the list)"
                 break  # the rest is a free-text reason
-            if rid not in RULES and rid not in META_RULES:
+            if rid not in RULES and rid not in META_RULES and rid not in MIGRATION_RULES:
                 invalid = f"unknown rule '{word}' (run `gulliver rules` for the list)"
                 break
             rules.append(rid)
@@ -808,6 +820,20 @@ def lint_file(file: Path, dialect: str = "duckdb", config: LintConfig | None = N
             add(f.rule, f.severity, f.message, f.fix, s, e, chunk.index)
         if with_fixes and findings:
             _place_fix(result, rendered, lines, chunk, chunk_sql, dialect, table_info)
+
+    # migration rules (GM001+, migrations.py) for the DDL that scale lint skips: asked for, or a migration file
+    migration_mode = config.migrations
+    if migration_mode == "auto" and not migration_rules.is_migration_path(result.path):
+        migration_mode = "off"
+    if migration_mode != "off" and chunks:
+        by_index = {c.index: c for c in chunks}
+        ddl, _, _ = migration_rules.lint_statements([(c.index, c.text(rendered.text)) for c in chunks], dialect,
+                                                    metadata.for_tables if metadata is not None else None)
+        if migration_mode == "auto":
+            migration_rules.cap_severity(ddl)
+        for m in ddl:
+            c = by_index[m.statement]
+            add(m.rule, m.severity, m.message, m.fix, c.start, c.tokens[0].end + 1, m.statement)
 
     code_spans = sorted((rendered.to_source(t.start), rendered.to_source(t.end + 1, end=True))
                         for chunk in chunks for t in chunk.tokens)

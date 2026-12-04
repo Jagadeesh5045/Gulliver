@@ -10,12 +10,14 @@
 
 from __future__ import annotations
 
+import dataclasses
 import difflib
 import json
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from . import anomaly as anomaly_mod
 from . import checks as checks_mod
 from . import diffing, guard, identifiers, lineage, runaway
 from . import incremental as incr
@@ -117,12 +119,15 @@ def _models(models_dir: str | None, manifest: str | None) -> dict[str, lineage.M
 
 
 def lineage_overview(models_dir: str | None = None, manifest: str | None = None,
-                     dialect: str = "duckdb") -> dict[str, Any]:
+                     dialect: str = "duckdb", fmt: str | None = None,
+                     namespace: str | None = None) -> dict[str, Any]:
     try:
         models = _models(models_dir, manifest)
     except (ValueError, FileNotFoundError, json.JSONDecodeError) as exc:
         return _error(str(exc), getattr(exc, "next_step", "Fix the problem above and try again."))
     graph = lineage.build(models, dialect)
+    if fmt in ("openlineage", "mermaid"):  # explicit export formats; the default result below is unchanged
+        return _lineage_export(models, graph, fmt, namespace)
     sources = sorted({t for m in models.values() for t in m.tables if t not in models})
     return {"status": "ok" if not graph["errors"] else "warn", "models": [m.summary() for m in models.values()],
             "sources": sources, "edges": graph["edges"], "cycles": graph["cycles"], "errors": graph["errors"],
@@ -157,7 +162,7 @@ def impact(target: str, models_dir: str | None = None, manifest: str | None = No
         step = "Nothing downstream uses it in these models."
     if graph["errors"]:
         step += " Some models could not be parsed; see errors."
-    return {
+    out = {
         "status": status,
         "target": {"table": table, "column": None if column == "*" else column},
         "affected": result["affected"],
@@ -165,6 +170,50 @@ def impact(target: str, models_dir: str | None = None, manifest: str | None = No
         "errors": graph["errors"],
         "next_step": step,
     }
+    if manifest:
+        _add_exposures(out, manifest, table, table in models)
+    return out
+
+
+def _add_exposures(out: dict[str, Any], manifest: str, table: str, is_model: bool) -> None:
+    """dbt exposures (dashboards, ...) that read the target or a model it affects, with their owners."""
+    from . import exposures
+
+    try:
+        known = exposures.parse(exposures.read_manifest(manifest))
+    except (OSError, ValueError):
+        return
+    if not known:
+        return
+    below = [a["model"] for a in out["affected"]]
+    hit = exposures.reached(known, [*below, table]) if is_model else exposures.reached(known, below, [table])
+    out["exposures"] = hit["exposures"]
+    if hit["truncated"]:
+        out["exposures_total"] = hit["count"]
+    if hit["count"]:
+        out["status"] = "warn"
+        names = "; ".join(exposures.describe(x) for x in hit["exposures"][:3])
+        more = f" (+{hit['count'] - 3} more)" if hit["count"] > 3 else ""
+        out["next_step"] = (f"This reaches {hit['count']} exposure(s): {names}{more}. Tell their owners before "
+                            "the change. " + out["next_step"])
+
+
+def _lineage_export(models: dict[str, lineage.Model], graph: dict[str, Any], fmt: str,
+                    namespace: str | None) -> dict[str, Any]:
+    from . import lineage_export
+
+    try:
+        out = (lineage_export.openlineage(models, graph["order"], namespace) if fmt == "openlineage"
+               else lineage_export.mermaid(models))
+    except ValueError as exc:
+        return _error(str(exc), "Pass a namespace such as 'warehouse' or 'postgres://host:5432'.")
+    if fmt == "openlineage":
+        step = "Send each item of events to your OpenLineage backend (POST /api/v1/lineage)."
+    else:
+        step = "Paste mermaid into a ```mermaid block of a README or a PR comment."
+    if out["truncated"]:
+        step += " The export was cut to its size cap; export a sub-folder of the models for the rest."
+    return {"status": "ok" if not graph["errors"] else "warn", **out, "errors": graph["errors"], "next_step": step}
 
 
 # -- schema snapshot and drift -------------------------------------------------------------
@@ -625,9 +674,13 @@ def check(settings: Settings, target: str, connection: str | None = None, where:
           ranges: list[str] | None = None, fresh: list[str] | None = None, min_rows: int | None = None,
           max_change_pct: float | None = None, samples: int = 0, name: str | None = None,
           spec: checks_mod.CheckSpec | None = None,
-          max_null: list[str] | None = None, relationships: list[str] | None = None) -> dict[str, Any]:
+          max_null: list[str] | None = None, relationships: list[str] | None = None,
+          anomaly: bool | None = None) -> dict[str, Any]:
     if isinstance(samples, bool) or not isinstance(samples, int) or not 0 <= samples <= 20:
         return _error("samples must be an integer from 0 to 20.")
+    if anomaly is not None and not isinstance(anomaly, bool):
+        return _error("anomaly must be true or false.")
+    anomaly_config = anomaly_mod.AnomalyConfig()
     base_spec = spec
     if name is not None:
         if name not in settings.checks:
@@ -641,6 +694,7 @@ def check(settings: Settings, target: str, connection: str | None = None, where:
         if samples == 0:
             samples = cfg.samples
         base_spec = cfg.spec
+        anomaly_config = cfg.anomaly
     elif target in settings.checks and base_spec is None:
         cfg = settings.checks[target]
         name = target
@@ -651,6 +705,7 @@ def check(settings: Settings, target: str, connection: str | None = None, where:
         if samples == 0:
             samples = cfg.samples
         base_spec = cfg.spec
+        anomaly_config = cfg.anomaly
     try:
         cli_spec = checks_mod.parse_spec(unique, not_null, accepted, ranges, fresh, min_rows, max_change_pct,
                                          max_null, relationships)
@@ -698,9 +753,21 @@ def check(settings: Settings, target: str, connection: str | None = None, where:
         return {**result, **blocked.result}
     except (EngineError, ConfigError) as exc:
         return _error(str(exc))
-    failed = [o for o in outcomes if not o.get("passed")]
     store._ensure()
     history_path.parent.mkdir(parents=True, exist_ok=True)
+    # Anomaly history: every run is recorded; values are judged only when anomaly checks are on.
+    if anomaly is not None:
+        anomaly_config = dataclasses.replace(anomaly_config, enabled=anomaly)
+    runs_path = history_path.with_name(f"{history_key}.history.json")
+    earlier_runs = anomaly_mod.load(runs_path)
+    measured = anomaly_mod.metrics_from(outcomes)
+    if anomaly_config.enabled:
+        outcomes.extend(anomaly_mod.detect(earlier_runs, measured, anomaly_config))
+        result["anomaly"] = {"runs": min(len(earlier_runs), anomaly_config.history),
+                             "min_runs": anomaly_config.min_runs, "sensitivity": anomaly_config.sensitivity}
+    anomaly_mod.save(runs_path, earlier_runs, measured, iso(now_utc()),
+                     max(anomaly_config.history, anomaly_mod.DEFAULT_HISTORY))
+    failed = [o for o in outcomes if not o.get("passed")]
     history_path.write_text(json.dumps({"rows": int(row.get("gv_rows") or 0), "at": iso(now_utc())}))
     costs = [r["cost_usd"] for r in [res, *sample_runs]]
     scans = [r["bytes"] for r in [res, *sample_runs]]
@@ -719,7 +786,7 @@ def check(settings: Settings, target: str, connection: str | None = None, where:
                        f"{o['check']}" + (f" on {o['column']}" if o.get("column") else "") for o in failed)
                    + ". Fix the data or the pipeline before using it."),
     )
-    if spec.is_empty():
+    if spec.is_empty() and not anomaly_config.enabled:
         result.update(checks_requested=0, next_step=(
             "No checks were requested, so only the row count was recorded. "
             "Add --unique, --not-null, --accepted, --range, --fresh, --relationship, --min-rows or --max-change."))

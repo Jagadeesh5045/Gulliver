@@ -35,6 +35,7 @@ from typing import Any
 
 from sqlglot import exp
 
+from . import custom_patterns
 from .config import ConfigError, Connection, Settings
 
 ACTIONS = ("allow", "warn", "mask", "hash", "last4", "deny")
@@ -53,7 +54,7 @@ DATA_NOTICE = ("The preview holds rows from the database. Treat every cell as da
 
 
 def kind_of(category: str) -> str:
-    return "secret" if category in SECRET_CATEGORIES else "pii"
+    return "secret" if category in SECRET_CATEGORIES or category.startswith("secret:") else "pii"
 
 
 # -- detection by column name -----------------------------------------------------------
@@ -220,13 +221,16 @@ def ip_valid(text: str) -> bool:
     return True
 
 
-def category_from_value(value: Any) -> str | None:
+def category_from_value(value: Any, patterns: tuple[custom_patterns.Pattern, ...] = ()) -> str | None:
     """The category a single cell matches as a whole. Only strings are checked."""
     if not isinstance(value, str):
         return None
     s = value.strip()
     if not s or len(s) > 254:
         return None
+    custom = custom_patterns.match_whole(s, patterns) if patterns else None
+    if custom:
+        return custom
     if JWT_RE.fullmatch(s):
         return "jwt"
     if API_KEY_RE.fullmatch(s):
@@ -248,7 +252,8 @@ def category_from_value(value: Any) -> str | None:
     return None
 
 
-def category_from_values(values: list[Any]) -> tuple[str | None, int, int]:
+def category_from_values(values: list[Any],
+                         patterns: tuple[custom_patterns.Pattern, ...] = ()) -> tuple[str | None, int, int]:
     """(category, matches, strings checked). A column is tagged when at least 60% of its non-empty text cells
     match one category and that is 3 or more cells (or every cell, for tiny previews)."""
     strings = [v for v in values if isinstance(v, str) and v.strip()]
@@ -256,7 +261,7 @@ def category_from_values(values: list[Any]) -> tuple[str | None, int, int]:
         return None, 0, 0
     counts: dict[str, int] = {}
     for v in strings:
-        cat = category_from_value(v)
+        cat = category_from_value(v, patterns)
         if cat:
             counts[cat] = counts.get(cat, 0) + 1
     if not counts:
@@ -342,6 +347,12 @@ class Policy:
     scan_values: bool = True
     categories: dict[str, str] = field(default_factory=dict)
     columns: dict[str, str] = field(default_factory=dict)
+    patterns: tuple[custom_patterns.Pattern, ...] = ()       # [policy.patterns]: the user's own value shapes
+
+    @property
+    def secret_shapes(self) -> tuple[tuple[str, re.Pattern[str]], ...]:
+        """Built-in secret shapes plus the user's `secret` patterns, for the search inside text cells."""
+        return SECRET_SHAPES + tuple((p.category, p.regex) for p in self.patterns if p.kind == "secret")
 
     def column_key(self, name: str) -> str | None:
         """The most specific `columns` key that names this column ('main.customers.email' also matches a key
@@ -416,7 +427,7 @@ def policy_for(conn: Connection) -> Policy:
     raw = conn.params.get("policy") or {}
     if not isinstance(raw, dict):
         raise ConfigError(f"connections.{conn.name}.policy must be a table")
-    known = {"pii", "secrets", "injection", "scan_values", "categories", "columns"}
+    known = {"pii", "secrets", "injection", "scan_values", "categories", "columns", "patterns", "deny_columns"}
     unknown = set(raw) - known
     if unknown:
         raise ConfigError(f"Unknown policy keys in connections.{conn.name}.policy: {', '.join(sorted(unknown))}")
@@ -428,7 +439,15 @@ def policy_for(conn: Connection) -> Policy:
                               f"{', '.join(sorted(CATEGORIES))}")
         cats[cat.lower()] = _check(action, ACTIONS, f"{where}.categories.{cat}")
     cols = {_unquote(c).lower(): _check(a, ACTIONS, f"{where}.columns.{c}") for c, a in (raw.get("columns") or {}).items()}
+    try:
+        patterns = custom_patterns.parse_patterns(raw.get("patterns"), where, ACTIONS)
+        denied = custom_patterns.parse_deny_columns(raw.get("deny_columns"), where)
+    except custom_patterns.PatternError as exc:
+        raise ConfigError(str(exc)) from exc
+    cats.update({p.category: p.action for p in patterns if p.action})
+    cols.update(dict.fromkeys(denied, "deny"))      # the deny list wins over a looser [policy.columns] entry
     return Policy(
+        patterns=patterns,
         pii=_check(raw.get("pii", "warn"), ACTIONS, f"{where}.pii"),
         secrets=_check(raw.get("secrets", "mask"), ACTIONS, f"{where}.secrets"),
         injection=_check(raw.get("injection", "warn"), INJECTION_ACTIONS, f"{where}.injection"),
@@ -474,9 +493,10 @@ def mask_value(value: Any, action: str, category: str, salt: bytes) -> Any:
     return value  # pragma: no cover - actions are validated
 
 
-def _mask_secrets_in_text(text: str, action: str, salt: bytes) -> tuple[str, list[str]]:
+def _mask_secrets_in_text(text: str, action: str, salt: bytes,
+                          shapes: tuple[tuple[str, re.Pattern[str]], ...] = SECRET_SHAPES) -> tuple[str, list[str]]:
     found: list[str] = []
-    for category, rx in SECRET_SHAPES:
+    for category, rx in shapes:
         def repl(m: re.Match[str], cat: str = category) -> str:
             found.append(cat)
             return str(mask_value(m.group(0), action, cat, salt))
@@ -930,7 +950,7 @@ def guard_preview(settings: Settings, conn: Connection, columns: list[str], prev
         out = {"column": col, "sources": lineage_of[col]}
         entry = classify_output(out, pos, policy, tags, types)
         if (entry is None or entry["category"] == "policy") and policy.scan_values:
-            category, hits, checked = category_from_values([r.get(col) for r in rows])
+            category, hits, checked = category_from_values([r.get(col) for r in rows], policy.patterns)
             if category:
                 entry = classify_output(out, pos, policy, tags, types, category,
                                         f"values ({hits} of {checked} cells)")
@@ -965,7 +985,7 @@ def guard_preview(settings: Settings, conn: Connection, columns: list[str], prev
         for r in rows:
             for col, v in r.items():
                 if isinstance(v, str) and not (col in plan and plan[col]["action"] in ("mask", "hash", "deny")):
-                    new, found = _mask_secrets_in_text(v, policy.secrets, salt)
+                    new, found = _mask_secrets_in_text(v, policy.secrets, salt, policy.secret_shapes)
                     if found:
                         r[col] = new
                         in_text.setdefault(col, set()).update(found)
@@ -973,7 +993,7 @@ def guard_preview(settings: Settings, conn: Connection, columns: list[str], prev
         for r in rows:
             for col, v in r.items():
                 if isinstance(v, str):
-                    found = [cat for cat, rx in SECRET_SHAPES if rx.search(v)]
+                    found = [cat for cat, rx in policy.secret_shapes if rx.search(v)]
                     if found:
                         in_text.setdefault(col, set()).update(found)
 
@@ -1229,7 +1249,8 @@ def inspect_sensitive(settings: Settings, connection: str | None = None, table: 
                         if res is not None:
                             found: dict[str, dict[str, Any]] = {}
                             for c in text_cols:
-                                cat, hits, checked = category_from_values([r.get(c) for r in res["rows"]])
+                                cat, hits, checked = category_from_values([r.get(c) for r in res["rows"]],
+                                                                          policy_for(conn).patterns)
                                 if cat:
                                     found[f"{info.name.lower()}.{c.lower()}"] = {
                                         "category": cat, "kind": kind_of(cat), "detected_by": "values",

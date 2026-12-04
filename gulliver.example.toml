@@ -72,12 +72,21 @@ channel = "cli"               # cli: a human runs `gulliver approve <receipt_id>
 # severity = { GV006 = "error" }
 # fail_on = "error"           # error | warn | info | never
 # exclude = ["models/legacy/*"]
+# migrations = "auto"         # GM rules on DDL: auto (files that look like migrations, capped at warn) | on | off
 
 # [review]                    # `gulliver review` / the GitHub Action
 # max_increase_pct = 100
 # max_increase_usd = 50       # per month for the whole change
 # runs_per_day = 1
 # fail_on = ["cost", "breaking_with_downstream", "new_lint_error", "superlinear"]
+# project_rules = true        # dbt project rules GP001+ on changed models, when a manifest of the branch is given
+
+# [policy]                    # your own recognizers for the result guard, for every connection
+# deny_columns = ["salary", "hr.people.national_id"]   # never returned; exact names, no wildcards
+# [policy.patterns.employee_id]
+# regex = "EMP-[0-9]{6}"      # a whole cell must match; a slow regex is refused when the config is loaded
+# kind = "pii"                # pii | secret (a secret is also masked inside longer text)
+# action = "mask"             # optional: allow | warn | mask | hash | last4 | deny
 
 
 # [checks.events]              # data quality checks: define once, run with `gulliver check events` or `gulliver check --all`
@@ -91,3 +100,5 @@ channel = "cli"               # cli: a human runs `gulliver approve <receipt_id>
 # fresh = { ts = "24h" }
 # min_rows = 1000
 # max_change_pct = 20
+# anomaly = true               # also judge row count, NULL rates and freshness against this check's own history
+# anomaly_sensitivity = 3.5    # band = median +/- sensitivity x 1.4826 x MAD over the last runs
