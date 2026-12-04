@@ -323,6 +323,7 @@ def test_http_off_loopback_needs_token_or_allowed_host():
 def test_gulliver_mcp_refuses_open_server(demo_db, state, monkeypatch, capsys):
     from gulliver import mcp_server
 
+    monkeypatch.setattr(mcp_server, "_ARGS", dict(mcp_server._ARGS))   # main() stores --dsn there
     monkeypatch.delenv("GULLIVER_MCP_TOKEN", raising=False)
     with pytest.raises(SystemExit) as exc:
         mcp_server.main(["--dsn", demo_db, "--http", "--host", "0.0.0.0", "--port", "0"])

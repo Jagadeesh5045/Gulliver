@@ -49,7 +49,6 @@
 - `spend --days N` refuses a value above 36500 (about 100 years) with `status: error`, a `next_step` and exit 1, before any date math, instead of an `OverflowError` traceback for a huge `--days`. Values from 1 to 36500 work as before. Thanks to @rohangoud17! (#107, #161)
 - `receipt --list --action` and `--connection` with no match list the actions or connections that do exist in `next_step` (for example `Actions in your receipts: preflight, run.`), one line per filter used, instead of always listing the statuses. Thanks to @dianatofficial! (#213, #218)
 - `top --days` outside 1-365 says `--days must be between 1 and 365.` and `diff --key ""` gets a `next_step` with the CLI form (`--key order_id`), instead of the generic "Fix the problem above and try again." Thanks to @dianatofficial! (#215, #217)
-
 - The result guard scans long text cells in linear time: `gulliver run "select repeat('a', 200000) as note"` took 35 seconds and now takes under a second. The JWT header and URL scheme patterns are bounded; what is masked is unchanged.
 - Lint and preflight on a SELECT with many columns are linear: 1,000 plain columns took 30 seconds and now take under a second.
 - SQL can no longer read `gulliver.toml` (DSNs and passwords) through DuckDB file functions from the working folder. The config file in use, any `gulliver.toml`, `*.env`, key files (`*.pem`, `*.key`, `id_rsa`, ...), `credentials.json` and `secrets.*` are refused with GS004, also through a glob or a symlink.
