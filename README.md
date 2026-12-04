@@ -34,7 +34,15 @@ An open-source MCP server and CLI that gives AI agents a dress rehearsal for SQL
 
 <p align="center">Works with <b>Claude Code</b>, <b>Codex</b>, <b>Cursor</b>, <b>Gemini CLI</b>, Claude Desktop, VS Code, Windsurf and any MCP client, on <b>DuckDB</b>, <b>Postgres</b>, <b>BigQuery</b> and <b>Snowflake</b>.</p>
 
-> **New in 0.5.0:** five new MCP tools, 21 in total. `gulliver_explain` reads the query plan as findings
+> **New in 0.6.0:** answer verification, one new MCP tool (22 in total) and one new prompt.
+> `gulliver verify-answer` (MCP `gulliver_verify_answer`, prompt `verified-answer`) takes the SQL behind a number
+> and measures on the real data the traps that make the number wrong while the query still runs: joins that repeat
+> rows (fan-out, chasm traps) or leave rows out, a `WHERE` that turns a `LEFT JOIN` into an inner join, `NOT IN`
+> over a NULL, more than one row per grain, and a total that differs from a known number or a second query
+> (GA001-GA008). Each check is a budget-gated query that returns counts only, and the result has a receipt.
+> `fail` means do not present the number. See [Verify the answer](#verify-the-answer).
+>
+> **In 0.5.0:** five new MCP tools, 21 in total. `gulliver_explain` reads the query plan as findings
 > (GX001-GX005) and proposes indexes, `gulliver_profile` shows what a column holds, `gulliver_query` runs the named
 > queries a human saved in `gulliver.toml`, `gulliver_test` unit-tests a model on CSV fixtures, and
 > `gulliver_migration_lint` checks DDL before it runs (GM001-GM012). Also: `diff --values` and `--profile`,
@@ -165,7 +173,8 @@ Warning: the query multiplies rows: about 256,655,285 output rows from at most 5
 The real full run returns 254,966,150 rows.
 
 Add `--json` to any command for machine-readable output. Exit codes: `0` ok, `1` error, `2` blocked,
-`3` needs rehearsal or approval, `4` a data check failed, so it also works as a CI check.
+`3` needs rehearsal or approval, `4` a check failed (a data check, or a trap `verify-answer` measured), so it also
+works as a CI check.
 
 ## Install the MCP server
 
@@ -276,7 +285,7 @@ measured in this repository. Open an issue if something here is wrong or out of 
 
 **MCP servers that let agents query databases**
 
-| | Gulliver 0.5 | cost-guard-mcp | Postgres MCP Pro | MCP Toolbox / BigQuery MCP | DBHub | Supabase MCP | Altimate Code |
+| | Gulliver 0.6 | cost-guard-mcp | Postgres MCP Pro | MCP Toolbox / BigQuery MCP | DBHub | Supabase MCP | Altimate Code |
 |---|---|---|---|---|---|---|---|
 | Cost estimate before running | ✓ labeled exact (BigQuery), upper bound (Snowflake), heuristic (DuckDB, Postgres) | ✓ labeled precise / upper bound / heuristic | EXPLAIN only | – (row and time limits) | – | – | FinOps history (Snowflake-first) |
 | Enforced budget | ✓ per query, day, bytes, runtime, agent, session | ✓ per call | time limit | – | rows, timeout | – | – |
@@ -294,7 +303,7 @@ measured in this repository. Open an issue if something here is wrong or out of 
 
 **SQL in CI and on pull requests**
 
-| | Gulliver 0.5 | SQLFluff | Squawk | dbt-costgate | Recce | Datafold |
+| | Gulliver 0.6 | SQLFluff | Squawk | dbt-costgate | Recce | Datafold |
 |---|---|---|---|---|---|---|
 | Knows table size, partitions and cost | ✓ with a connection | – | – | BigQuery bytes | – | – |
 | SARIF / PR annotations | ✓ SARIF, GitHub, GitLab, JUnit | ✓ SARIF, GitHub, GitLab | ✓ GitHub | Markdown comment | PR comment | PR comment |
@@ -487,9 +496,18 @@ $ gulliver --dsn demo.duckdb verify-answer "select u.country, sum(e.amount) as r
     where e.event_type = 'buy' group by u.country"
 fail: Do not trust this answer yet: 99,994 of 100,000 users u rows (>99.9%) match more than one events p row
 (up to 32) in the main query, so SUM(e.amount) counts them up to 32 times (1,150,426 extra rows).
+
+- Join u -> e ON u.user_id = e.user_id in the main query: each of the 1,249,610 events e rows meets at most one
+  users u row per group, so SUM(e.amount) counts each row once.
+- GA001 99,994 of 100,000 users u rows (>99.9%) match more than one events p row (up to 32) ...
   fix (GA001): Aggregate events p to one row per join value in a subquery or CTE before the join, or use EXISTS
   when events p only filters the rows. COUNT(DISTINCT ...) only fixes counts, not sums.
+
+2 gated queries, $0.
 ```
+
+With `EXISTS` instead of the second join, `--grain country` and `--total revenue --against "<a second query>"`,
+the same question passes: one row per country, and a total of 62,486,108.8 that matches the second query.
 
 | Rule | Trap |
 |---|---|
@@ -503,7 +521,10 @@ fail: Do not trust this answer yet: 99,994 of 100,000 users u rows (>99.9%) matc
 | GA008 | a join it cannot measure (said, not guessed) |
 
 `status: fail` (exit 4) means: do not present the number; each finding has a `fix`. The `evidence` lines are what
-the agent shows with the answer. The `verified-answer` MCP prompt walks an agent through it. Tested end to end on
+the agent shows with the answer. Each measuring statement goes through the budget gate (estimate, approval, loop
+guard, ledger); one that may not run is listed in `not_checked`, and `--max-checks` (0-20, default 8) caps them.
+A `--total` on a column the policy masks, hashes or denies is refused. Every run writes a receipt with the verified
+SQL. The `verified-answer` MCP prompt walks an agent through it. Tested end to end on
 DuckDB; on the other engines the statements are checked to parse. [Details](docs/features/verify-answer.md)
 
 ## Pipeline tools
@@ -954,6 +975,9 @@ migration|dbt`):
 | Migration (DDL) | GM001-GM012 | `gulliver lint --migrations`, files that look like migrations, `gulliver_migration_lint` |
 | dbt project | GP001-GP004 | `gulliver review` with a dbt manifest, on changed models |
 
+Answer checks from `gulliver verify-answer` are GA001-GA008 ([Verify the answer](#verify-the-answer)); they are
+measured on the data, not linted.
+
 Plan findings from `gulliver explain` are GX001-GX005 ([docs/features/explain.md](docs/features/explain.md)).
 
 ## CLI reference
@@ -1046,6 +1070,12 @@ It is a growth curve fitted on three samples, so it comes with a confidence leve
 confidence is high, up to x0.25-4 when it is low). On BigQuery the money estimate uses the exact dry-run bytes of the
 full query. After a real run, the receipt shows predicted versus actual. Joins and skewed data can grow faster than
 the data; Gulliver flags that (growth exponent above 1.3) instead of hiding it.
+
+**Can Gulliver tell whether the number is right?**
+In part. `gulliver verify-answer` measures, on the real data, the traps that make a query's number wrong while it
+still runs: joins that repeat or leave out rows, a `LEFT JOIN` turned into an inner join, `NOT IN` over a NULL,
+more than one row per grain, and a total that differs from a known number or a second query. It checks the SQL
+against the data, not against the question: a query with the wrong date range still passes.
 
 **Can the agent change or delete data?**
 Not by default. Only `SELECT` runs. Writes (`CREATE TABLE ... AS SELECT`, `INSERT ... SELECT`) need both the call

@@ -1,6 +1,6 @@
 # Gulliver (llms.txt)
 
-> Dress rehearsal for SQL on big data: preflight cost, rehearse on samples, predict the full run, run inside a budget; a read-only gate (GS001-GS004, DuckDB sandbox), a result guard for personal data and prompt injection, a runaway guard for loops and per-agent budgets; plus impact, drift, data-diff, translate, incremental advice, quality checks, the most expensive repeated queries (top) and a PR gate (review). 19 MCP tools. MCP server `gulliver-mcp`, CLI `gulliver`. Source: https://github.com/laaielichter/gulliver
+> Dress rehearsal for SQL on big data: preflight cost, rehearse on samples, predict the full run, run inside a budget; a read-only gate (GS001-GS004, DuckDB sandbox), a result guard for personal data and prompt injection, a runaway guard for loops and per-agent budgets; plus impact, drift, data-diff, translate, incremental advice, quality checks, the most expensive repeated queries (top), a PR gate (review), query plan findings (explain), column profiles, saved queries, model unit tests, migration lint, and answer verification (verify-answer: joins that repeat or leave out rows, NOT IN with NULLs, grain and totals, measured on the real data, GA001-GA008). 22 MCP tools. MCP server `gulliver-mcp`, CLI `gulliver`. Source: https://github.com/laaielichter/gulliver
 
 Gulliver checks SQL before it touches big data. Use it whenever you are about to run SQL you wrote against a
 real table (DuckDB, BigQuery, Snowflake or Postgres), especially when you do not know how big the tables are.
