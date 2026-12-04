@@ -345,6 +345,26 @@ def test_review_manifest_folder_is_an_error_not_missing(tmp_path, state):
     assert r["status"] == "block" and r["reason"] == "base_manifest_missing"
 
 
+def test_review_manifest_folder_trailing_slash_hint_has_single_slash(tmp_path, state):
+    base = _manifest(tmp_path / "base.json", {"a": ("select 1 as x", [])})
+    head = _manifest(tmp_path / "head.json", {"a": ("select 1 as x", [])})
+    folder = tmp_path / "target"
+    folder.mkdir()
+    _manifest(folder / "manifest.json", {"a": ("select 1 as x", [])})
+
+    r = review.review(None, manifest_base=base, manifest_head=f"{folder}/")
+    assert r["status"] == "error"
+    assert r["next_step"] == (f"Pass the manifest.json file inside it, for example "
+                              f"--manifest-head {folder}/manifest.json.")
+    assert "//manifest.json" not in r["next_step"]
+
+    r = review.review(None, manifest_base=f"{folder}/", manifest_head=head)
+    assert r["status"] == "error"
+    assert r["next_step"] == (f"Pass the manifest.json file inside it, for example "
+                              f"--manifest-base {folder}/manifest.json.")
+    assert "//manifest.json" not in r["next_step"]
+
+
 def test_cli_review_manifest_folder_returns_error(tmp_path, state, capsys):
     base = _manifest(tmp_path / "base.json", {"a": ("select 1 as x", [])})
     folder = tmp_path / "target"

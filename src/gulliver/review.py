@@ -517,16 +517,18 @@ def _read_review_manifest(
 
 def _collect_manifests(manifest_base: str | None, manifest_head: str | None) -> dict[str, Any]:
     if manifest_head and Path(manifest_head).is_dir():
+        folder = manifest_head.rstrip("/\\") or manifest_head
         return {"status": "error", "error": f"head manifest is a folder, not a file: {manifest_head}",
                 "next_step": f"Pass the manifest.json file inside it, for example --manifest-head "
-                             f"{manifest_head}/manifest.json."}
+                             f"{folder}/manifest.json."}
     if not manifest_head or not Path(manifest_head).is_file():
         return {"status": "error", "error": f"head manifest not found: {manifest_head}",
                 "next_step": "Run `dbt compile` (or dbt build) on the branch and pass its target/manifest.json."}
     if manifest_base and Path(manifest_base).is_dir():
+        folder = manifest_base.rstrip("/\\") or manifest_base
         return {"status": "error", "error": f"base manifest is a folder, not a file: {manifest_base}",
                 "next_step": f"Pass the manifest.json file inside it, for example --manifest-base "
-                             f"{manifest_base}/manifest.json."}
+                             f"{folder}/manifest.json."}
     if not manifest_base or not Path(manifest_base).is_file():
         return {"status": "block", "action": "review", "reason": "base_manifest_missing",
                 "next_step": f"The base manifest ({manifest_base or 'not given'}) is missing, so nothing can be "
