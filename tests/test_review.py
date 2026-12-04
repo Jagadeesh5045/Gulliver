@@ -322,6 +322,41 @@ def test_review_missing_or_foreign_base_manifest_blocks(tmp_path, state):
     assert review.review(None, manifest_base=other, manifest_head=head)["reason"] == "base_manifest_stale"
 
 
+def test_review_manifest_folder_is_an_error_not_missing(tmp_path, state):
+    base = _manifest(tmp_path / "base.json", {"a": ("select 1 as x", [])})
+    head = _manifest(tmp_path / "head.json", {"a": ("select 1 as x", [])})
+    folder = tmp_path / "target"
+    folder.mkdir()
+    _manifest(folder / "manifest.json", {"a": ("select 1 as x", [])})
+
+    r = review.review(None, manifest_base=base, manifest_head=str(folder))
+    assert r["status"] == "error"
+    assert r["error"] == f"head manifest is a folder, not a file: {folder}"
+    assert r["next_step"] == (f"Pass the manifest.json file inside it, for example "
+                              f"--manifest-head {folder}/manifest.json.")
+
+    r = review.review(None, manifest_base=str(folder), manifest_head=head)
+    assert r["status"] == "error"
+    assert r["error"] == f"base manifest is a folder, not a file: {folder}"
+    assert r["next_step"] == (f"Pass the manifest.json file inside it, for example "
+                              f"--manifest-base {folder}/manifest.json.")
+
+    r = review.review(None, manifest_base=str(tmp_path / "nope.json"), manifest_head=head)
+    assert r["status"] == "block" and r["reason"] == "base_manifest_missing"
+
+
+def test_cli_review_manifest_folder_returns_error(tmp_path, state, capsys):
+    base = _manifest(tmp_path / "base.json", {"a": ("select 1 as x", [])})
+    folder = tmp_path / "target"
+    folder.mkdir()
+
+    code = main(["review", "--manifest-base", base, "--manifest-head", str(folder), "--json"])
+    assert code == 1
+    data = json.loads(capsys.readouterr().out)
+    assert data["status"] == "error"
+    assert data["error"] == f"head manifest is a folder, not a file: {folder}"
+
+
 @pytest.mark.parametrize("role", ["base", "head"])
 @pytest.mark.parametrize(("contents", "message"), [
     ("{", "is not valid JSON: {path} (line 1, column 2)"),
