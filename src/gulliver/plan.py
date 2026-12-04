@@ -465,8 +465,9 @@ def _explain(settings: Settings, sql: str, connection: str | None, analyze: bool
         nodes = normalize(engine.name, raw) if raw is not None else []
         masked = guard.mask_plan_text(settings, conn, list(walk(nodes)), _PLAN_TEXT)
         if masked:
-            notes.append("Secret-shaped text in the plan (" + ", ".join(masked) + ") was masked by the result "
-                         "policy.")
+            kinds = len(masked)   # a count only: the category names come out of the secret scan
+            notes.append(f"Secret-shaped text in the plan ({kinds} kind{'s' if kinds != 1 else ''}) was masked by "
+                         "the result policy.")
         found = findings_from_plan(nodes, engine.name, info_dicts, analyzed,
                                    _work_mem(engine) if nodes and not analyzed else None)
         lint_rules = {f.rule for f in lint_found}
