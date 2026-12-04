@@ -10,7 +10,7 @@ load fewer tool schemas.
   auto-approve limit to avoid it, which is the opposite of what the limit is for.
 - Clients that never read AGENTS.md do not know the loop (inspect, preflight, rehearse, run, receipt).
 - Agents call `gulliver_inspect` again and again for the same context.
-- All 16 tool schemas take about 25 KB of the agent's context, even when the task only needs the query loop.
+- All 16 tool schemas take about 33 KB of the agent's context, even when the task only needs the query loop.
 - A rehearsal on a slow warehouse looks like a hung call.
 
 ## Approval in the MCP client (elicitation), opt-in
@@ -132,8 +132,9 @@ gulliver mcp --toolset core                  # same through the main CLI
 gulliver tools --format openai --toolset core
 ```
 
-Sizes measured with mcp 2.3.0 (`tools/list` JSON): all 16 tools 25.6 KB, `core` (8 tools) 10.9 KB, `pipeline`
-(11 tools) 17.8 KB. Input schemas only (`gulliver tools`): 19.2 KB, 7.6 KB and 13.6 KB.
+Sizes measured with mcp 2.3.0 (`tools/list` JSON, with the output schemas): all 16 tools 33.5 KB, `core`
+(8 tools) 14.6 KB, `pipeline` (11 tools) 23.3 KB. Input schemas only (`gulliver tools`): 27.1 KB, 11.2 KB and
+19.0 KB.
 
 ## Typed output
 
@@ -143,6 +144,25 @@ the same object, so clients that only read text see no change. mcp 2.x already s
 open schema before; the typed schema adds about 200 bytes per tool.
 
 `gulliver_run` is marked `destructiveHint: true` when any connection in `gulliver.toml` has `allow_write = true`.
+
+## Strict arguments, `isError` and cancelling
+
+- **Unknown arguments are refused.** Every `inputSchema` has `additionalProperties: false`, and the server checks
+  it too: a call with a misspelled argument (`conection`) returns `status: error` with the valid names in `error`
+  and `valid_arguments`, instead of running without it. Documented arguments work as before.
+- **`isError`.** A result with `status: error` (engine or config problem, bad arguments) is sent with
+  `isError: true` (mcp 2.x). `block`, `fail`, `needs_rehearsal` and `needs_approval` are answers, so they keep
+  `isError: false`. `structuredContent` and the text block are the same as before in both cases.
+- **Cancelling.** When the client sends `notifications/cancelled` for a `gulliver_run` or `gulliver_rehearse`
+  call, the server interrupts the DuckDB query instead of letting it finish in the background. Postgres, BigQuery
+  and Snowflake queries still run until their own timeout.
+
+## HTTP off loopback
+
+`gulliver-mcp --http` binds `127.0.0.1`. With any other `--host` it starts only when `GULLIVER_MCP_TOKEN` is set
+(clients send `Authorization: Bearer <token>`; anything else gets 401) or `--allowed-host NAME[:PORT]` is given
+(other `Host` headers get 421), and it prints a warning. The token is read from the environment, not from a
+flag, so it is not visible in the process list.
 
 ## Guarantees
 

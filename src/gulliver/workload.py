@@ -135,12 +135,27 @@ def normalize(sql: str, dialect: str = "duckdb") -> str | None:
             return exp.var("?")
         return node
 
+    # A quoted identifier keeps its case: "Events" and "events" are different tables on Postgres and Snowflake.
+    # It is swapped for a marker while the rest of the text is lower-cased.
+    quoted: list[str] = []
+
+    def protect(node: exp.Expression) -> exp.Expression:
+        node = strip(node)
+        if isinstance(node, exp.Identifier) and node.args.get("quoted") and isinstance(node.this, str) \
+                and node.this != node.this.lower():
+            quoted.append(node.this)
+            return exp.Identifier(this=f"__gv_quoted_{len(quoted) - 1}__", quoted=True)
+        return node
+
     try:
-        tree = trees[0].transform(strip)
+        tree = trees[0].transform(protect)
         text = tree.sql(dialect=dialect, comments=False)
     except Exception:  # an odd construct sqlglot cannot regenerate: fall back to the text form
         return None
-    return " ".join(text.split()).lower()
+    text = " ".join(text.split()).lower()
+    for i, name in enumerate(quoted):
+        text = text.replace(f"__gv_quoted_{i}__", name)
+    return text
 
 
 def _text_shape(sql: str) -> str:
@@ -476,6 +491,7 @@ def read_file(path: str, days: float) -> History:
                                  "Use CSV with a header, or JSON lines, with at least a 'query' column.")) from None
     entries: list[Entry] = []
     skipped = 0
+    negative = 0
     for raw in rows:
         if not isinstance(raw, dict):
             skipped += 1
@@ -487,16 +503,26 @@ def read_file(path: str, days: float) -> History:
             skipped += 1
             continue
         try:
-            entries.append(Entry(sql=str(got["sql"]), calls=int(float(got["calls"])) if got["calls"] else 1,
-                                 bytes=_int(got["bytes"]), runtime_s=_float(got["runtime_s"]),
-                                 cost_usd=_float(got["cost_usd"]),
-                                 engine_hash=str(got["engine_hash"]) if got["engine_hash"] else None))
+            entry = Entry(sql=str(got["sql"]), calls=int(float(got["calls"])) if got["calls"] else 1,
+                          bytes=_int(got["bytes"]), runtime_s=_float(got["runtime_s"]),
+                          cost_usd=_float(got["cost_usd"]),
+                          engine_hash=str(got["engine_hash"]) if got["engine_hash"] else None)
         except (TypeError, ValueError, OverflowError):
             skipped += 1
+            continue
+        if any(v is not None and v < 0 for v in (entry.calls, entry.bytes, entry.runtime_s, entry.cost_usd)):
+            negative += 1   # a negative count or cost would be subtracted from the totals
+            continue
+        entries.append(entry)
     notes = [f"The file is taken to cover {days:g} day(s) (days); per-month numbers scale from that."]
     if skipped:
         notes.append(f"{skipped} row(s) skipped: no query text or numbers that do not parse.")
+    if negative:
+        notes.append(f"{negative} row(s) skipped: negative calls, bytes, runtime or cost.")
     if not entries and rows:
+        if negative and not skipped:
+            raise SourceError(_error(f"No usable rows in {path}: every row has a negative calls, bytes, runtime "
+                                     "or cost value.", "Export the numbers as zero or positive values."))
         raise SourceError(_error(f"No usable rows in {path}.", "The file needs a 'query' column (or sql)."))
     return History(entries, days, "from the file", notes)
 

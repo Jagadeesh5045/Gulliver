@@ -50,6 +50,20 @@
 - `receipt --list --action` and `--connection` with no match list the actions or connections that do exist in `next_step` (for example `Actions in your receipts: preflight, run.`), one line per filter used, instead of always listing the statuses. Thanks to @dianatofficial! (#213, #218)
 - `top --days` outside 1-365 says `--days must be between 1 and 365.` and `diff --key ""` gets a `next_step` with the CLI form (`--key order_id`), instead of the generic "Fix the problem above and try again." Thanks to @dianatofficial! (#215, #217)
 
+- The result guard scans long text cells in linear time: `gulliver run "select repeat('a', 200000) as note"` took 35 seconds and now takes under a second. The JWT header and URL scheme patterns are bounded; what is masked is unchanged.
+- Lint and preflight on a SELECT with many columns are linear: 1,000 plain columns took 30 seconds and now take under a second.
+- SQL can no longer read `gulliver.toml` (DSNs and passwords) through DuckDB file functions from the working folder. The config file in use, any `gulliver.toml`, `*.env`, key files (`*.pem`, `*.key`, `id_rsa`, ...), `credentials.json` and `secrets.*` are refused with GS004, also through a glob or a symlink.
+- `diff` without `--columns` returns `warn` and `identical: false` when one side has columns the other lacks, with `shared_columns_identical`; before it said `identical: true`. When a compared column has a different type on each side (`1` vs `'1'`), the result is `warn` with `type_differences` and a note that values are compared as text.
+- Table names that need quoting work in `inspect`, `check` and `diff` (`"my table"`, `my table`, `order`), and `inspect` describes DuckDB views. A name with garbage after it (`events x`, `events;drop`) is no longer resolved to `events`, and `inspect 'ev"ents'` says not found instead of a traceback. Postgres and Snowflake lookups fold unquoted names the way the engine does and keep quoted names as written; BigQuery accepts backticks around each part.
+- `-f file.sql` reads a file that starts with a UTF-8 byte order mark.
+- `gulliver-mcp --http` with a `--host` other than loopback no longer starts an open server: it needs `GULLIVER_MCP_TOKEN` (clients send `Authorization: Bearer <token>`) or `--allowed-host NAME[:PORT]`, and prints a warning.
+- Deeply nested SQL (hundreds of parentheses or subqueries) gives `status: block` with a reason instead of a `RecursionError` traceback, for `lint`, `fix`, `preflight`, `run` and the MCP tools.
+- MCP tools refuse arguments they do not have, with the valid names in `error` and `valid_arguments`; every `inputSchema` has `additionalProperties: false`. Before, a misspelled argument was dropped silently.
+- MCP results with `status: error` are sent with `isError: true` (mcp 2.x). `block`, `fail`, `needs_rehearsal` and `needs_approval` keep `isError: false`.
+- `top` no longer merges queries that differ only in the case of a quoted identifier (`"Events"` vs `"events"`), and skips rows of an input file with negative calls, bytes, runtime or cost, with a note, instead of subtracting them from the totals.
+- Cancelling a `gulliver_run` or `gulliver_rehearse` call from the MCP client (`notifications/cancelled`) interrupts the DuckDB query; before it kept running in the background.
+- README and docs: the lint rule count (20) and the tool schema sizes (33.5 KB for all 16 tools with output schemas, 14.6 KB for `core`) are the measured values.
+
 ### Added
 - Turkish translation of the quick start and the start of "Install the MCP server" in `docs/translations/README.tr.md`, linked from the README. Thanks to @jakalijey! (#159, #276)
 - `check --relationship COL=TABLE.COL` (repeatable; `COL=SCHEMA.TABLE.COL` also works; MCP `relationships`) counts orphan rows, non-NULL values missing from the other table, in the same single gated scan as the other checks. A failure gives `status: fail` and exit 4, `--samples N` lists orphan values, and a table the connection may not read blocks the whole check. Tested on DuckDB. Thanks to @Alkhanizi-hashem! (#109, #282)

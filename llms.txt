@@ -77,6 +77,13 @@ Do not run the same query again and again. If `gulliver_run` returns `block` wit
   do not merge; report the flags.
 - When asked what costs the most: `gulliver_top`. Offer only the `fixed_sql` it marks as the same rows, and say
   whether the saving is `exact` or `heuristic`.
+- `gulliver_diff` without `columns` returns `warn` and `identical: false` when one side has columns the other
+  lacks (`column_differences`), even when the shared columns match (`shared_columns_identical: true`). Values are
+  compared as text; `type_differences` and `status: warn` tell you when a column's type differs between the sides.
+- Table names that need quotes work quoted or plain in `inspect`, `check` and `diff` (`"my table"`, `my table`,
+  `"order"`); views can be inspected. A name with anything after it (`events x`, `events;drop`) is not found.
+- Over MCP, an argument a tool does not have is refused with `status: error` and `valid_arguments`; fix the name
+  and call again. `status: error` results have `isError: true`.
 
 On the CLI, `--dialect` for `lint`, `fix`, `lineage`, `impact` and `top` accepts only `duckdb`, `postgres`,
 `bigquery` or `snowflake`. Other values exit `2` and list the valid choices on stderr, even with `--json`.

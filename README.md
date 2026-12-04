@@ -68,7 +68,7 @@ Gulliver sits between the agent and the warehouse:
 | Step | Tool | What happens |
 |---|---|---|
 | 1 | `gulliver_inspect` | Which tables are big? Rows, bytes, partitions, columns. Metadata only, free. |
-| 2 | `gulliver_preflight` | Bytes, rows and money **before** running, plus **scale lint** (15 rules), the read-only gate and the budget gate. When a safe rewrite exists, the answer already contains the fixed SQL (`autofix`). |
+| 2 | `gulliver_preflight` | Bytes, rows and money **before** running, plus **scale lint** (20 rules), the read-only gate and the budget gate. When a safe rewrite exists, the answer already contains the fixed SQL (`autofix`). |
 | 3 | `gulliver_rehearse` | Runs the query on 1%, 3% and 10% samples, fits a growth curve and **predicts the full run** with a confidence range. Catches joins that multiply rows. |
 | 4 | `gulliver_run` | Runs the full query only inside the budget. Otherwise answers `needs_rehearsal` or `needs_approval`. The rows come back marked as untrusted data, with secrets masked and personal data flagged. |
 | 5 | `gulliver_receipt` | Markdown proof for the human: what was estimated, rehearsed, approved and run, and predicted vs actual. |
@@ -216,6 +216,12 @@ In `~/.gemini/settings.json`, the same `mcpServers` block as for Claude Desktop 
 
 `gulliver-mcp --http --port 8765` serves `http://127.0.0.1:8765/mcp` (Streamable HTTP).
 
+The default host is loopback: only clients on the same machine can connect. With another `--host` (for example
+`0.0.0.0`) the server refuses to start open. Set `GULLIVER_MCP_TOKEN` (16 characters or more; clients send
+`Authorization: Bearer <token>`), or pass `--allowed-host NAME[:PORT]` for each host name clients use (other
+`Host` headers get 421), or both. It prints a warning either way: the connection is plain HTTP, so put TLS in
+front of it. A Host check alone is not authentication.
+
 ### Without MCP: OpenAI and Gemini function calling
 
 Every tool is also a CLI command with `--json`, and `gulliver tools --format openai` or `--format gemini` prints
@@ -223,8 +229,8 @@ ready-made function-calling definitions for the OpenAI or Gemini APIs.
 
 ### More of MCP than tools
 
-All 16 tool schemas take about 25.6 KB of the agent's context. `gulliver-mcp --toolset core` loads only the
-8 query tools (about 10.9 KB); `--toolset pipeline` loads the pipeline tools; a comma list mixes sets and tool
+All 16 tool schemas take about 33.5 KB of the agent's context. `gulliver-mcp --toolset core` loads only the
+8 query tools (about 14.6 KB); `--toolset pipeline` loads the pipeline tools; a comma list mixes sets and tool
 names. The server also offers resources (`gulliver://rules`, `gulliver://status`, table metadata, receipts),
 prompts (`safe-query-loop`, `refactor-and-prove`, `make-incremental`), progress during a rehearsal, and a typed
 `outputSchema` on every tool.
@@ -255,7 +261,7 @@ measured in this repository. Open an issue if something here is wrong or out of 
 | Index tuning, health checks | – | – | ✓ | Postgres observability tools | opt-in health check | – | – |
 | Lineage, data diff, drift, incremental, quality checks | ✓ | – | – | – | – | – | lineage and many more tools |
 | Engines | DuckDB, Postgres (tested in CI); BigQuery, Snowflake (beta, tested with fakes) | BigQuery, Snowflake, Databricks | Postgres | many | Postgres, MySQL, MariaDB, SQL Server, Oracle, SQLite | Supabase Postgres | about 10 warehouses |
-| Tool schema in the agent's context | 16 tools, 25.6 KB; `--toolset core` 10.9 KB | 4 tools | 9 tools | ≈19k tokens for 28 tools (measured by DBHub) | ≈1.4k tokens (its own claim) | ≈19k tokens (measured by DBHub) | 100+ tools |
+| Tool schema in the agent's context | 16 tools, 33.5 KB; `--toolset core` 14.6 KB | 4 tools | 9 tools | ≈19k tokens for 28 tools (measured by DBHub) | ≈1.4k tokens (its own claim) | ≈19k tokens (measured by DBHub) | 100+ tools |
 | Open source | ✓ MIT | ✓ MIT | ✓ MIT | ✓ | ✓ | ✓ | ✓ MIT |
 
 **SQL in CI and on pull requests**
@@ -865,7 +871,7 @@ gulliver spend [--by agent|day|table|session|task|connection|kind] [--days 7] [-
 gulliver audit verify [--head HASH]   check the hash chain over ledger, receipts and approvals
 gulliver prune [--older-than 30d] [--keep-last N] [--dry-run]   clean up old receipts and expired approvals; keep-last must be at least 0
 gulliver tools --format mcp|openai|gemini [--toolset core|pipeline|all|NAMES]
-gulliver mcp [--http] [--host HOST] [--port N] [--toolset core|pipeline|all|NAMES]   start the MCP server
+gulliver mcp [--http] [--host HOST] [--port N] [--allowed-host NAME] [--toolset core|pipeline|all|NAMES]   start the MCP server
 ```
 
 On the CLI, `--dialect` for `lint`, `fix`, `lineage`, `impact` and `top` accepts only `duckdb`, `postgres`,
@@ -956,7 +962,8 @@ Ideas for what comes next, not promises. Each one is open for help:
 - GS005: look up the user functions a Postgres query calls in `pg_proc`, and block those in untrusted languages or
   with `SECURITY DEFINER`. It needs a live-server test setup.
 - More same-rows rewrites in `gulliver_fix`, and more `--verify` coverage (window functions with ties are skipped today).
-- Stopping the engine job when a rehearsal is cancelled from the MCP client.
+- Stopping the engine job when a run or rehearsal is cancelled from the MCP client, on Postgres, BigQuery and
+  Snowflake (DuckDB queries are interrupted today).
 - Databricks and ClickHouse engines.
 
 Have a case where an agent's SQL went wrong at scale? [Open an issue](https://github.com/laaielichter/Gulliver/issues/new/choose).
