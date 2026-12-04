@@ -132,8 +132,9 @@ gulliver mcp --toolset core                  # same through the main CLI
 gulliver tools --format openai --toolset core
 ```
 
-Sizes measured with mcp 2.3.0 (`tools/list` JSON): all 16 tools 25.6 KB, `core` (8 tools) 10.9 KB, `pipeline`
-(11 tools) 17.8 KB. Input schemas only (`gulliver tools`): 19.2 KB, 7.6 KB and 13.6 KB.
+Sizes measured with mcp 2.3.0 (the `gulliver tools` definitions: name, description and input schema, as JSON): all
+19 tools 33.1 KB, `core` (8 tools) 11.4 KB, `pipeline` (11 tools) 20.1 KB. Input schemas alone: 22.6 KB, 7.6 KB
+and 14.2 KB.
 
 ## Typed output
 
