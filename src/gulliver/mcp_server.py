@@ -58,6 +58,8 @@ More tools for pipelines:
 - gulliver_profile: what the columns hold (nulls, distinct, min/max, top values) in one budget-checked scan.
 - gulliver_query: named, parameterized queries a human defined; list them, or run one by name with params.
 - gulliver_inspect with search=...: find tables by name or column; detail names -> summary -> columns, paged.
+- gulliver_verify_answer: before presenting a number, check the SQL on the real data for joins that repeat or leave
+  out rows, NOT IN with NULLs, the grain and a reconciled total. status fail: do not present it; apply the fixes.
 
 Every result has `status` and `next_step`. Follow next_step. Status block means: do not try to work around it,
 change the SQL. Only SELECT, and CREATE/INSERT ... SELECT (when a human enabled writes), are accepted.
@@ -705,6 +707,40 @@ def _register_plan_profile_query_tools(server: Any) -> None:
             return _guard(queries.list_queries, connection=connection, limit=limit, offset=offset)
         return await native.cancellable(_guard, queries.run_query, name, params=params, connection=connection,
                                         max_rows=max_rows)
+
+    @server.tool(name="gulliver_verify_answer", annotations=RUNS_QUERIES,
+                 description="Before you present a number from SQL you wrote: check the query for the silent traps "
+                             "that make an answer wrong while it still runs, measured on the real data. GA001 a "
+                             "join repeats the rows a SUM/AVG/COUNT adds up (fan-out), GA002 COUNT(*) where every "
+                             "table repeats (chasm trap), GA003 an inner join leaves out rows with no partner or a "
+                             "NULL key, GA004 a WHERE filter turns a LEFT JOIN into an inner join, GA005 NOT IN "
+                             "over a subquery with NULLs, GA006 more than one row per grain, GA007 the total "
+                             "differs from expect_total or an independent against query, GA008 a join it cannot "
+                             "measure. Each check is a priced, budget-gated query that returns counts only. status "
+                             "fail: do not present the answer, apply each finding's fix and verify again. Show "
+                             "the evidence lines with the answer.")
+    async def gulliver_verify_answer(
+        sql: SQL,
+        connection: CONNECTION = None,
+        grain: Annotated[list[str] | None, Field(description="Output columns the answer should have one row per, "
+                                                             "e.g. ['region', 'month'].")] = None,
+        total_column: Annotated[str | None, Field(description="Output column to add up and compare with "
+                                                              "expect_total or against.")] = None,
+        expect_total: Annotated[float | None, Field(description="A known total that total_column must add up "
+                                                                "to.")] = None,
+        against: Annotated[str | None, Field(description="An independent SELECT (another formulation) that "
+                                                          "returns one number: the expected total.")] = None,
+        tolerance: Annotated[float, Field(description="Relative difference allowed for the total, 0-1 "
+                                                      "(0.01 = 1%).", ge=0, le=1)] = 0.0,
+        max_checks: Annotated[int, Field(description="Join and NULL queries to run; the rest are listed in "
+                                                     "not_checked. 0 runs only the grain and total checks.",
+                                         ge=0, le=20)] = 8,
+    ) -> ToolResult:
+        from . import answer_check
+
+        return await native.cancellable(_guard, answer_check.verify_answer, sql, connection=connection,
+                                        grain=grain, total_column=total_column, expect_total=expect_total,
+                                        against=against, tolerance=tolerance, max_checks=max_checks)
 
 
 def tool_schemas(toolset: str | None = None) -> list[dict[str, Any]]:

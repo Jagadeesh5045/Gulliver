@@ -15,7 +15,7 @@ macros. Gulliver can lint the SQL without a dbt installation or a warehouse.
 
 ## Try the lint locally
 
-Install Gulliver with `python -m pip install gulliver-mcp==0.5.0`, then run these
+Install Gulliver with `python -m pip install gulliver-mcp==0.6.0`, then run these
 commands from this directory:
 
 ```bash

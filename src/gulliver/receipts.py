@@ -133,14 +133,28 @@ def render_markdown(rec: dict[str, Any]) -> str:
             lines += ["", "The preview in this receipt was stored after masking."]
         lines.append("")
 
+    if rec.get("verdict"):   # verify_answer
+        lines += ["## Verdict", "", str(rec["verdict"]), ""]
+        lines += [f"- {e}" for e in rec.get("evidence") or []]
+        lines += [f"- **{f.get('severity')}** {f.get('rule')}: fix: {f.get('fix')}" for f in rec.get("findings") or []]
+        lines += [f"- Not checked: {n.get('check')}: {n.get('reason') or n.get('status')}"
+                  for n in rec.get("not_checked") or []]
+        lines.append("")
+
     if rec.get("checks"):
         lines += ["## Data quality checks", "", "| Check | Column | Result | Detail |", "|---|---|---|---|"]
         for c in rec["checks"]:
             detail = ", ".join(f"{k}={v}" for k, v in c.items()
-                               if k not in ("check", "column", "passed", "samples", "samples_guard", "samples_skipped"))
+                               if k not in ("check", "column", "passed", "samples", "samples_guard", "samples_skipped",
+                                            "sql", "sql_truncated"))
+            detail = " ".join(detail.split()).replace("|", "\\|")   # one table row, whatever the values hold
             lines.append(f"| {c['check']} | {c.get('column') or ''} | {'pass' if c.get('passed') else 'FAIL'} | "
                          f"{detail} |")
         lines.append("")
+        for n, c in enumerate(rec["checks"], 1):
+            if c.get("sql"):
+                lines += [f"### Check {n} ({c['check']}) SQL" + (" (cut)" if c.get("sql_truncated") else ""), "",
+                          _sql_block(str(c["sql"])), ""]
         for c in rec["checks"]:
             if "samples" in c:
                 lines += [f"### Sample values: {c['check']} on {c.get('column', '')}", "",

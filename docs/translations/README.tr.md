@@ -1,5 +1,14 @@
 Asıl kaynak İngilizce README'dir; bu çeviriyle çelişirse o geçerlidir: [README.md](../../README.md)
 
+> **0.6.0 ile gelenler:** cevap doğrulama; bir yeni MCP aracı (toplam 22) ve bir yeni prompt.
+> `gulliver verify-answer` (MCP `gulliver_verify_answer`, prompt `verified-answer`) bir sayının arkasındaki SQL'i
+> alır ve sorgu hatasız çalışsa bile sayıyı yanlış yapan tuzakları gerçek veri üzerinde ölçer: satırları tekrarlayan
+> (fan-out, chasm trap) ya da satır kaybettiren join'ler, `LEFT JOIN`'i inner join'e çeviren bir `WHERE`, NULL
+> döndüren bir alt sorgu üzerinde `NOT IN`, grain başına birden fazla satır ve bilinen bir sayıdan ya da ikinci bir
+> sorgudan farklı çıkan toplam (GA001-GA008). Her kontrol bütçe kapısından geçen ve yalnızca sayım döndüren bir
+> sorgudur; sonuç bir makbuzla (receipt) kaydedilir. `fail`, o sayının sunulmaması gerektiği anlamına gelir.
+> Ayrıntılar: [verify-answer rehberi](../../docs/features/verify-answer.md) (İngilizce).
+>
 > **0.5.0 ile gelenler:** beş yeni MCP aracı, toplam 21. `gulliver_explain` sorgu planını bulgular olarak okur
 > (GX001-GX005) ve indeks önerir, `gulliver_profile` bir sütunda ne olduğunu gösterir, `gulliver_query` bir insanın
 > `gulliver.toml` içine kaydettiği adlandırılmış sorguları çalıştırır, `gulliver_test` bir modeli CSV örnek
@@ -43,7 +52,8 @@ Warning: the query multiplies rows: about 256,655,285 output rows from at most 5
 Gerçek tam çalıştırma 254,966,150 satır döndürür.
 
 Makinenin okuyabileceği çıktı için her komuta `--json` ekle. Çıkış kodları: `0` tamam, `1` hata, `2` engellendi,
-`3` prova ya da onay gerekiyor, `4` bir veri kontrolü başarısız oldu; bu sayede CI kontrolü olarak da kullanılabilir.
+`3` prova ya da onay gerekiyor, `4` bir kontrol başarısız oldu (bir veri kontrolü ya da `verify-answer`'ın
+ölçtüğü bir tuzak); bu sayede CI kontrolü olarak da kullanılabilir.
 
 ## MCP sunucusunu kurma
 

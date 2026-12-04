@@ -137,6 +137,9 @@ gulliver receipt
 ## 7. Where to go next
 
 - Feature pages in `docs/features/` (lint, check, diff, review, …)
+- Before you present a number from a query with joins: `gulliver verify-answer` measures joins that repeat or
+  leave out rows, `NOT IN` over a NULL, the grain and the total on the demo data
+  ([features/verify-answer.md](features/verify-answer.md))
 - Budget and connection settings in `gulliver.toml` (see `gulliver.example.toml`)
 - `AGENTS.md` for the status values and the loop description
 - The MCP server for use inside Claude Code, Cursor, or any MCP client

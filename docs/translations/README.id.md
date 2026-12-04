@@ -1,6 +1,15 @@
 Versi asli — README berbahasa Inggris (sumber kebenaran): https://github.com/laaielichter/Gulliver/blob/main/README.md
 
-> **Baru di 0.5.0:** lima tool MCP baru, total 21. `gulliver_explain` membaca query plan sebagai temuan
+> **Baru di 0.6.0:** verifikasi jawaban, satu tool MCP baru (total 22) dan satu prompt baru.
+> `gulliver verify-answer` (MCP `gulliver_verify_answer`, prompt `verified-answer`) mengambil SQL di balik sebuah
+> angka dan mengukur di data yang sebenarnya jebakan yang membuat angka itu salah walaupun query tetap berjalan:
+> join yang mengulang baris (fan-out, chasm trap) atau membuang baris, `WHERE` yang mengubah `LEFT JOIN` menjadi
+> inner join, `NOT IN` atas NULL, lebih dari satu baris per grain, dan total yang berbeda dari angka yang diketahui
+> atau dari query kedua (GA001-GA008). Setiap pemeriksaan adalah query yang melewati budget gate dan hanya
+> mengembalikan jumlah baris, dan hasilnya disertai receipt. `fail` berarti angka itu jangan disajikan.
+> Panduan: [verify-answer](../../docs/features/verify-answer.md) (bahasa Inggris).
+>
+> **Di 0.5.0:** lima tool MCP baru, total 21. `gulliver_explain` membaca query plan sebagai temuan
 > (GX001-GX005) dan mengusulkan index, `gulliver_profile` menunjukkan isi sebuah kolom, `gulliver_query` menjalankan
 > query bernama yang disimpan manusia di `gulliver.toml`, `gulliver_test` menguji model dengan baris fixture CSV,
 > dan `gulliver_migration_lint` memeriksa DDL sebelum dijalankan (GM001-GM012). Juga: `diff --values` dan
@@ -43,7 +52,8 @@ Warning: the query multiplies rows: about 256,655,285 output rows from at most 5
 Eksekusi penuh yang sebenarnya mengembalikan 254,966,150 baris.
 
 Tambahkan `--json` ke perintah apa pun untuk output yang bisa dibaca mesin. Kode exit: `0` berhasil, `1` error,
-`2` diblokir, `3` perlu rehearsal atau approval, `4` pemeriksaan data gagal, jadi bisa juga dipakai sebagai CI check.
+`2` diblokir, `3` perlu rehearsal atau approval, `4` sebuah pemeriksaan gagal (pemeriksaan data, atau jebakan
+yang diukur `verify-answer`), jadi bisa juga dipakai sebagai CI check.
 
 ## Memasang MCP server
 

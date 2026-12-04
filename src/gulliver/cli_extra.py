@@ -1,4 +1,4 @@
-"""CLI commands and flags added after 0.4.0: explain, profile, query, and the extra flags of inspect, lint,
+"""CLI commands and flags added after 0.4.0: explain, profile, query, verify-answer, and the extra flags of inspect, lint,
 lineage, impact, diff and top. Kept in one file so cli.py only has two hooks (arguments and dispatch)."""
 
 from __future__ import annotations
@@ -33,6 +33,18 @@ def add_arguments(sub: Any, add_sql_args: Any, dialects: list[str]) -> None:
     p.add_argument("--max-rows", type=int, default=None)
     p.add_argument("--limit", type=int, default=20, help="Listing: queries per page (1-50)")
     p.add_argument("--offset", type=int, default=0, help="Listing: skip this many queries")
+
+    p = sub.add_parser("verify-answer", help="Check a query's answer for silent traps on the real data: joins that "
+                                             "repeat or drop rows, NOT IN with NULLs, grain and totals (exit 4 = "
+                                             "do not trust it)")
+    add_sql_args(p)
+    p.add_argument("--grain", metavar="COLS", help="Output columns the answer must be unique on, e.g. region,month")
+    p.add_argument("--total", metavar="COL", help="Output column to add up and compare with --expect or --against")
+    p.add_argument("--expect", type=float, metavar="NUMBER", help="The total --total must add up to")
+    p.add_argument("--against", metavar="SQL", help="An independent SELECT that returns the expected total")
+    p.add_argument("--tolerance", type=float, default=0.0,
+                   help="Relative difference allowed for the total (0-1; 0.01 = 1%%, default 0)")
+    p.add_argument("--max-checks", type=int, default=8, help="Gated join and NULL queries to run (0-20, default 8)")
 
     # flags on commands that already exist
     p = sub.choices["inspect"]
@@ -94,6 +106,13 @@ def dispatch(args: argparse.Namespace, settings: Settings, conn: str | None, rea
         result = profile.profile(settings, args.target, connection=conn, where=args.where, columns=csv(args.columns),
                                  top_k=args.top_k, bins=args.bins, max_columns=args.max_columns)
         return text_or_json(result, profile.render_text)
+    if args.command == "verify-answer":
+        from . import answer_check
+
+        result = answer_check.verify_answer(settings, read_sql(args), connection=conn, grain=csv(args.grain),
+                                            total_column=args.total, expect_total=args.expect, against=args.against,
+                                            tolerance=args.tolerance, max_checks=args.max_checks)
+        return text_or_json(result, answer_check.render_text)
     if args.command == "query":
         from . import queries
 

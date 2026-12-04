@@ -10,7 +10,7 @@ load fewer tool schemas.
   auto-approve limit to avoid it, which is the opposite of what the limit is for.
 - Clients that never read AGENTS.md do not know the loop (inspect, preflight, rehearse, run, receipt).
 - Agents call `gulliver_inspect` again and again for the same context.
-- All 21 tool schemas take about 48.3 KB of the agent's context, even when the task only needs the query loop.
+- All 22 tool schemas take about 51.3 KB of the agent's context, even when the task only needs the query loop.
 - A rehearsal on a slow warehouse looks like a hung call.
 
 ## Approval in the MCP client (elicitation), opt-in
@@ -114,6 +114,7 @@ Read-only context a client can attach without a tool call (metadata only, no tab
 | `safe-query-loop` | `question`, `connection` | inspect, preflight (with autofix), rehearse, run, receipt |
 | `refactor-and-prove` | `sql`, `key`, `goal`, `connection` | `gulliver_fix`, preflight before vs after, `gulliver_diff` |
 | `make-incremental` | `sql`, `time_column`, `unique_key`, `connection` | `gulliver_incremental`, then `gulliver_diff` |
+| `verified-answer` | `question`, `grain`, `connection` | preflight, `gulliver_verify_answer` (fix and verify again on `fail`), run, present with the evidence |
 
 A server started with a smaller tool set only offers the prompts whose tools it has.
 
@@ -132,9 +133,9 @@ gulliver mcp --toolset core                  # same through the main CLI
 gulliver tools --format openai --toolset core
 ```
 
-Sizes measured with mcp 2.3.0 (`tools/list` JSON, with the output schemas): all 21 tools 48.3 KB, `core`
-(8 tools) 15.3 KB, `pipeline` (13 tools) 31.4 KB. Input schemas only (`gulliver tools`): 39.9 KB, 12.0 KB and
-26.3 KB. `gulliver_explain`, `gulliver_profile` and `gulliver_query` are in `all` only: add them by name
+Sizes measured with mcp 2.3.0 (`tools/list` JSON, with the output schemas): all 22 tools 51.3 KB, `core`
+(8 tools) 15.3 KB, `pipeline` (13 tools) 31.4 KB. Input schemas only (`gulliver tools`): 42.5 KB, 12.0 KB and
+26.3 KB. `gulliver_explain`, `gulliver_profile`, `gulliver_query` and `gulliver_verify_answer` are in `all` only: add them by name
 (`--toolset core,gulliver_profile`).
 
 ## Typed output
@@ -155,7 +156,7 @@ open schema before; the typed schema adds about 200 bytes per tool.
   `isError: true` (mcp 2.x). `block`, `fail`, `needs_rehearsal` and `needs_approval` are answers, so they keep
   `isError: false`. `structuredContent` and the text block are the same as before in both cases.
 - **Cancelling.** When the client sends `notifications/cancelled` for a `gulliver_run`, `gulliver_rehearse`,
-  `gulliver_profile`, `gulliver_query`, `gulliver_explain` or `gulliver_test` call, the server interrupts the
+  `gulliver_profile`, `gulliver_query`, `gulliver_explain`, `gulliver_test` or `gulliver_verify_answer` call, the server interrupts the
   DuckDB query instead of letting it finish in the background. Postgres, BigQuery and Snowflake queries still
   run until their own timeout.
 
