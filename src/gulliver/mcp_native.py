@@ -631,6 +631,12 @@ PROMPTS: dict[str, dict[str, Any]] = {
         "description": "Turn a model that rebuilds everything into an incremental one, with the saving and a proof.",
         "tools": ("gulliver_incremental", "gulliver_diff"),
     },
+    "verified-answer": {
+        "title": "Answer with a verified number",
+        "description": "Answer a data question and check the SQL for joins that repeat or leave out rows, NULL "
+                       "traps, grain and totals before presenting the number.",
+        "tools": ("gulliver_preflight", "gulliver_verify_answer", "gulliver_run"),
+    },
 }
 
 
@@ -684,8 +690,24 @@ def make_incremental(sql: str, time_column: str = "", unique_key: str = "", conn
    unique key. Say "identical" only when identical is true."""
 
 
+def verified_answer(question: str, grain: str = "", connection: str = "") -> str:
+    grain_hint = f" with grain = [{', '.join(g.strip() for g in grain.split(',') if g.strip())}]" if grain else ""
+    return f"""Answer this question with SQL{_conn_hint(connection)}, and verify the number before you present it:
+
+{question}
+
+1. Write one SELECT. Decide its grain first: what one output row stands for.
+2. gulliver_preflight; fix any `block` and use `autofix.fixed_sql` when it is offered.
+3. gulliver_verify_answer with the same SQL{grain_hint}. When you know a total from elsewhere (a control total,
+   or the same number computed another way), pass total_column with expect_total or against.
+4. status fail: do not present the number. Apply each finding's `fix` (for example aggregate the many side
+   before the join) and verify again. status warn: read the findings and not_checked.
+5. gulliver_run with the verified SQL. Present the answer together with the `evidence` lines and say what was
+   not verified."""
+
+
 _PROMPT_FUNCS = {"safe-query-loop": safe_query_loop, "refactor-and-prove": refactor_and_prove,
-                 "make-incremental": make_incremental}
+                 "make-incremental": make_incremental, "verified-answer": verified_answer}
 
 
 def register_prompts(server: Any, available_tools: list[str]) -> list[str]:

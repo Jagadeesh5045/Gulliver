@@ -16,6 +16,7 @@ import duckdb
 import pytest
 
 from gulliver import dbt_render, dbt_rules, features, guard, mcp_native, migrations, modeltest, plan, profile, queries, search
+from gulliver.answer_check import RULES as ANSWER_RULES
 from gulliver.cli import main
 from gulliver.config import load_settings
 from gulliver.lint import RULES as SCALE_RULES
@@ -85,13 +86,14 @@ def server(odd, tmp_path, monkeypatch):
     return build_server()
 
 
-NEW_TOOLS = {"gulliver_migration_lint", "gulliver_test", "gulliver_explain", "gulliver_profile", "gulliver_query"}
+NEW_TOOLS = {"gulliver_migration_lint", "gulliver_test", "gulliver_explain", "gulliver_profile", "gulliver_query",
+             "gulliver_verify_answer"}
 
 
 # -- strict MCP arguments know every tool and argument ---------------------------------------------------------
 def test_tool_counts_and_toolsets():
     tools = {t.name for t in asyncio.run(build_server().list_tools())}
-    assert len(tools) == 21
+    assert len(tools) == 22
     assert tools >= NEW_TOOLS
     assert set(CORE_TOOLS) <= tools and set(PIPELINE_TOOLS) <= tools
     assert len(asyncio.run(build_server("core").list_tools())) == len(CORE_TOOLS) == 8
@@ -120,6 +122,9 @@ VALID_CALLS = [
     ("gulliver_diff", {"left": "events", "right": "select id, k + 1 as k from events", "key": ["id"], "values": 2,
                        "profile": True}),
     ("gulliver_check", {"target": "events", "unique": ["id"], "anomaly": True}),
+    ("gulliver_verify_answer", {"sql": "select e.k, count(*) as n from events e join events f on f.id = e.id "
+                                       "group by e.k", "grain": ["k"], "total_column": "n", "expect_total": 1000,
+                                "tolerance": 0, "max_checks": 4}),
 ]
 
 
@@ -166,7 +171,7 @@ def test_status_error_of_a_new_tool_is_an_mcp_error(server):
 # -- rule ids: every family has its own prefix -----------------------------------------------------------------
 def test_rule_families_do_not_share_ids():
     families = {"GV": set(SCALE_RULES), "GM": set(migrations.RULES), "GP": set(dbt_rules.RULES),
-                "GX": set(plan.PLAN_RULES)}
+                "GX": set(plan.PLAN_RULES), "GA": set(ANSWER_RULES)}
     for prefix, ids in families.items():
         assert ids and all(i.startswith(prefix) for i in ids), prefix
     assert sorted(plan.PLAN_RULES) == ["GX001", "GX002", "GX003", "GX004", "GX005"]
