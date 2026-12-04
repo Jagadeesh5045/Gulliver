@@ -20,6 +20,10 @@ class EngineError(RuntimeError):
     """A readable error from an engine (bad SQL, missing table, timeout...)."""
 
 
+class PlanNotSupported(EngineError):
+    """This engine has no query plan Gulliver can read (see plan.py)."""
+
+
 class MissingDriver(EngineError):
     """The optional Python driver for this engine is not installed."""
 
@@ -110,6 +114,15 @@ class Engine(ABC):
     @abstractmethod
     def estimate(self, sql: str) -> Estimate:
         """Estimate bytes, rows and cost without running the query."""
+
+    def plan(self, sql: str, analyze: bool = False, timeout_s: float | None = None) -> Any:
+        """The engine's own query plan (EXPLAIN) for plan.py. analyze=True RUNS the query (EXPLAIN ANALYZE):
+        callers must pass the budget gate first. Engines without a readable plan raise PlanNotSupported."""
+        raise PlanNotSupported(f"{self.name} has no query plan that Gulliver reads; the estimate still applies.")
+
+    def estimate_from_plan(self, plan: Any) -> Estimate:
+        """The Estimate that `estimate()` derives from a plan returned by `plan()` (so EXPLAIN runs once)."""
+        raise PlanNotSupported(f"{self.name} has no query plan that Gulliver reads.")
 
     @abstractmethod
     def execute(self, sql: str, preview_rows: int, timeout_s: float | None = None,

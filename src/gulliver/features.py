@@ -98,7 +98,7 @@ class ModelsNotFoundError(FileNotFoundError):
         self.next_step = next_step
 
 
-def _models(models_dir: str | None, manifest: str | None) -> dict[str, lineage.Model]:
+def _models(models_dir: str | None, manifest: str | None, compiled: str | None = None) -> dict[str, lineage.Model]:
     if not models_dir and not manifest:
         raise ValueError("Give a models folder (--models) or a dbt manifest.json (--manifest).")
     if models_dir and Path(models_dir).is_file():
@@ -107,7 +107,7 @@ def _models(models_dir: str | None, manifest: str | None) -> dict[str, lineage.M
             "Give the folder that holds the .sql models, for example --models models/ "
             "(or pass --manifest path/to/manifest.json for dbt).",
         )
-    models = lineage.load_models(models_dir, manifest)
+    models = lineage.load_models(models_dir, manifest, compiled) if compiled else lineage.load_models(models_dir, manifest)
     if models_dir and not models:
         raise ModelsNotFoundError(
             f"No .sql files found in models folder: {models_dir}",
@@ -117,9 +117,9 @@ def _models(models_dir: str | None, manifest: str | None) -> dict[str, lineage.M
 
 
 def lineage_overview(models_dir: str | None = None, manifest: str | None = None,
-                     dialect: str = "duckdb") -> dict[str, Any]:
+                     dialect: str = "duckdb", compiled: str | None = None) -> dict[str, Any]:
     try:
-        models = _models(models_dir, manifest)
+        models = _models(models_dir, manifest, compiled)
     except (ValueError, FileNotFoundError, json.JSONDecodeError) as exc:
         return _error(str(exc), getattr(exc, "next_step", "Fix the problem above and try again."))
     graph = lineage.build(models, dialect)
@@ -130,9 +130,9 @@ def lineage_overview(models_dir: str | None = None, manifest: str | None = None,
 
 
 def impact(target: str, models_dir: str | None = None, manifest: str | None = None,
-           dialect: str = "duckdb") -> dict[str, Any]:
+           dialect: str = "duckdb", compiled: str | None = None) -> dict[str, Any]:
     try:
-        models = _models(models_dir, manifest)
+        models = _models(models_dir, manifest, compiled)
         table, column = lineage.parse_target(target)
     except (ValueError, FileNotFoundError, json.JSONDecodeError) as exc:
         return _error(str(exc), getattr(exc, "next_step", "Fix the problem above and try again."))
@@ -263,7 +263,11 @@ def translate(settings: Settings | None, sql: str, target: str, source: str = "d
 # -- data diff -------------------------------------------------------------------------------
 def diff(settings: Settings, left_sql: str, right_sql: str, key: list[str], connection: str | None = None,
          right_connection: str | None = None, columns: list[str] | None = None,
-         buckets: int = diffing.DEFAULT_BUCKETS, max_keys: int = 20) -> dict[str, Any]:
+         buckets: int = diffing.DEFAULT_BUCKETS, max_keys: int = 20, values: int = 0,
+         profile: bool = False) -> dict[str, Any]:
+    if isinstance(values, bool) or not isinstance(values, int) or not 0 <= values <= diffing.MAX_VALUE_KEYS:
+        return _error(f"values must be a whole number from 0 to {diffing.MAX_VALUE_KEYS}.",
+                      "Pass values=5 (--values 5) to see left vs right values for 5 changed keys.")
     if not key:
         return _error("Give the key column(s) that identify a row, e.g. key=['order_id'].",
                       "Pass the column(s) that identify a row, for example --key order_id.")
@@ -330,7 +334,15 @@ def diff(settings: Settings, left_sql: str, right_sql: str, key: list[str], conn
                     left, left_sql, key, compare_cols, modulus, chosen, row_budget + 1), "diff", preview_rows=row_budget + 1)
                 rk = _gated_run(settings, rconn.name, right, diffing.keys_sql(
                     right, right_sql, key, compare_cols, modulus, chosen, row_budget + 1), "diff", preview_rows=row_budget + 1)
-                details = diffing.compare_keys(lk["rows"], rk["rows"], max_keys, columns=compare_cols)
+                # value samples (opt-in): two more gated queries, rows through the result guard
+                from .diff_values import DiffValues
+
+                value_run = DiffValues(settings, (lconn, left, left_sql), (rconn, right, right_sql), key)
+                details = diffing.compare_keys(lk["rows"], rk["rows"], max_keys, columns=compare_cols,
+                                               fetch_values=value_run.fetch if values else None,
+                                               value_keys_max=values)
+                cost += value_run.cost
+                value_run.report(result, details, values)
                 cost += (lk["cost_usd"] or 0) + (rk["cost_usd"] or 0)
                 notes = result.get("notes", [])
                 if not complete and details.get("changed", {}).get("count", 0) > 0:
@@ -358,6 +370,14 @@ def diff(settings: Settings, left_sql: str, right_sql: str, key: list[str], conn
                                             "Counts above cover a sample of the differing rows; left_rows and "
                                             "right_rows are the full totals.")
                                          + " Inspect the sample keys."))
+                value_run.finish(result)
+            if profile:   # column profiles of both sides (one more gated statement each), compared
+                from . import profile as profile_mod
+
+                result["profile"] = profile_mod.diff_profiles(
+                    settings, (lconn, left, left_sql), (rconn, right, right_sql), compare_cols)
+                result["cost_usd"] = round(result["cost_usd"] + (result["profile"].get("cost_usd") or 0), 6)
+                result["next_step"] += " " + profile_mod.diff_next_step(result["profile"])
     except Blocked as blocked:
         return {**result, **blocked.result}
     except (EngineError, ConfigError) as exc:
@@ -376,6 +396,7 @@ def _as_query(text: str) -> str:
     if stripped and all(ch.isalnum() or ch in "._`\"[]-" for ch in stripped):
         return f"SELECT * FROM {stripped}"
     return stripped
+
 
 
 # -- incremental advisor -------------------------------------------------------------------------

@@ -548,7 +548,8 @@ def cli_lint(args: Any) -> int:
         dialect, metadata = _dialect_and_metadata(args, config, stack, bool(args.metadata))
         result = lint_paths(args.sql, dialect=dialect, config=config, fail_on=args.fail_on,
                             exclude=args.exclude or (), warn_unused_ignores=True if args.warn_unused_ignores else None,
-                            metadata=metadata, baseline=args.baseline, write_baseline_to=write_to)
+                            metadata=metadata, baseline=args.baseline, write_baseline_to=write_to,
+                            compiled=getattr(args, "compiled", None))
     text = render(result, fmt)
     _write_or_print(text, args.output)
     if args.output and fmt != "text":

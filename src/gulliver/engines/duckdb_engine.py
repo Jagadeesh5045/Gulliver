@@ -251,8 +251,32 @@ class DuckDBEngine(Engine):
             return []
         return plan if isinstance(plan, list) else [plan]
 
+    def plan(self, sql: str, analyze: bool = False, timeout_s: float | None = None) -> Any:
+        """EXPLAIN (FORMAT JSON). analyze=True runs the query: the caller passes the budget gate first."""
+        if not analyze:
+            return self._plan(sql)
+        timer = None
+        if timeout_s:
+            timer = threading.Timer(timeout_s, self.con.interrupt)
+            timer.daemon = True
+            timer.start()
+        try:
+            row = self.con.execute(f"EXPLAIN (ANALYZE, FORMAT JSON) {sql}").fetchall()
+        except Exception as exc:
+            raise EngineError(_clean_error(exc)) from exc
+        finally:
+            if timer:
+                timer.cancel()
+        text = row[0][1] if row and len(row[0]) > 1 else "{}"
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError:
+            return {}
+
     def estimate(self, sql: str) -> Estimate:
-        plan = self._plan(sql)
+        return self.estimate_from_plan(self._plan(sql))
+
+    def estimate_from_plan(self, plan: Any) -> Estimate:
         root_rows = _first_cardinality(plan)
         scanned = 0
         notes: list[str] = []

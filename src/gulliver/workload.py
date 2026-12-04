@@ -672,7 +672,8 @@ def _resolve_source(source: str, path: str | None, engine_name: str) -> tuple[st
 
 def top(settings: Settings, source: str = "auto", connection: str | None = None, days: int = 7,
         limit: int = 20, analyze: int = 10, rank_by: str = "auto", path: str | None = None,
-        dialect: str | None = None, min_calls_per_day: float = 10.0, refresh_per_day: float = 1.0) -> dict[str, Any]:
+        dialect: str | None = None, min_calls_per_day: float = 10.0, refresh_per_day: float = 1.0,
+        indexes: bool = False) -> dict[str, Any]:
     """The most expensive repeated queries, with a priced, same-rows rewrite for the top ones."""
     if rank_by not in RANK_BY:
         return _error(f"rank_by must be one of {', '.join(RANK_BY)}")
@@ -724,7 +725,7 @@ def top(settings: Settings, source: str = "auto", connection: str | None = None,
             else:
                 history = read_snowflake_history(settings, conn.name, engine, int(days))
             result.update(_report(history, dialect, engine, limit, analyze, rank_by, min_calls_per_day,
-                                  refresh_per_day))
+                                  refresh_per_day, indexes=indexes))
     except SourceError as exc:
         return {**result, **exc.result}
     except Blocked as blocked:
@@ -737,7 +738,7 @@ def top(settings: Settings, source: str = "auto", connection: str | None = None,
 
 
 def _report(history: History, dialect: str, engine: Engine | None, limit: int, analyze: int, rank_by: str,
-            min_calls_per_day: float, refresh_per_day: float) -> dict[str, Any]:
+            min_calls_per_day: float, refresh_per_day: float, indexes: bool = False) -> dict[str, Any]:
     groups = group_entries(history.entries, dialect)
     if rank_by == "auto":
         rank_by = "cost" if any((g.cost_usd or 0) > 0 for g in groups) else "runtime"
@@ -773,6 +774,10 @@ def _report(history: History, dialect: str, engine: Engine | None, limit: int, a
             item["analysis"] = analyze_group(g, dialect, engine, factor)
         ranked.append(item)
     out["top"] = ranked
+    if indexes:
+        from . import indexadvisor
+
+        out["indexes"] = indexadvisor.for_top(ranked[: max(analyze, 0)], groups, dialect, engine, rank_by, factor)
     out["materialize"] = materialize_candidates(groups, dialect, window, min_calls_per_day, refresh_per_day)[:limit]
     fixed = {t["fingerprint"] for t in ranked if (t.get("analysis") or {}).get("fix")}
     for m in out["materialize"]:
@@ -874,6 +879,10 @@ def render_text(result: dict[str, Any]) -> str:
                      else f"saves ~{m.get('runtime_s_saved_per_month', 0):,.0f}s/month")
             lines.append(f"  {m['fingerprint']}  {m['calls_per_day']:g} calls/day  {saved}  "
                          f"{' '.join(m['sql'].split())[:60]}")
+    if result.get("indexes"):
+        from .indexadvisor import render_workload_text
+
+        lines += render_workload_text(result["indexes"])
     if totals.get("bytes"):
         lines += ["", f"scanned in total: {_fmt_bytes(totals['bytes'])}"]
     lines += ["", f"next: {result.get('next_step', '')}"]

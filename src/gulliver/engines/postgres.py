@@ -106,12 +106,29 @@ class PostgresEngine(Engine):
         return info
 
     # -- estimation ----------------------------------------------------------------
-    def estimate(self, sql: str) -> Estimate:
-        rows = self._run(f"EXPLAIN (FORMAT JSON) {sql}")
+    def plan(self, sql: str, analyze: bool = False, timeout_s: float | None = None) -> Any:
+        """EXPLAIN (FORMAT JSON). analyze=True runs the query: the caller passes the budget gate first."""
+        options = "ANALYZE, BUFFERS, FORMAT JSON" if analyze else "FORMAT JSON"
+        if analyze and timeout_s:
+            self._run(f"SET statement_timeout = {int(timeout_s * 1000)}")
+        try:
+            rows = self._run(f"EXPLAIN ({options}) {sql}")
+        finally:
+            if analyze and timeout_s:
+                try:
+                    self._run("SET statement_timeout = 0")
+                except EngineError:
+                    pass
         plan_doc = rows[0][0] if rows else []
         if isinstance(plan_doc, str):
             plan_doc = json.loads(plan_doc)
-        return estimate_from_plan(plan_doc, self._relation_bytes)
+        return plan_doc
+
+    def estimate_from_plan(self, plan: Any) -> Estimate:
+        return estimate_from_plan(plan, self._relation_bytes)
+
+    def estimate(self, sql: str) -> Estimate:
+        return self.estimate_from_plan(self.plan(sql))
 
     def _relation_bytes(self, schema: str | None, relation: str) -> int | None:
         rows = self._run(

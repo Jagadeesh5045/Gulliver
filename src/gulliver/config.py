@@ -34,7 +34,7 @@ class ConfigError(ValueError):
 
 # top-level keys of gulliver.toml; [lint] is read in lint_files.py and [review] in review.py
 KNOWN_TOP_LEVEL = frozenset(
-    {"connections", "default_connection", "budget", "approval", "state_dir", "lint", "review", "checks"}
+    {"connections", "default_connection", "budget", "approval", "state_dir", "lint", "review", "checks", "queries"}
 )
 
 
@@ -168,6 +168,7 @@ class Settings:
     state_dir: Path
     approval_channel: str = "cli"   # [approval] channel: "cli" (default) or "elicitation" (MCP client asks the human)
     checks: dict[str, CheckConfig] = field(default_factory=dict)
+    queries: dict[str, Any] = field(default_factory=dict)   # [queries.<name>]: named, parameterized queries (queries.py)
 
     def connection(self, name: str | None = None) -> Connection:
         key = name or self.default_connection
@@ -324,8 +325,17 @@ def load_settings(
 
         checks[check_name] = parse_check_config(str(check_name), check_data)
 
+    queries: dict[str, Any] = {}
+    for query_name, query_data in (data.get("queries") or {}).items():
+        if not isinstance(query_data, dict):
+            raise ConfigError(f"[queries.{query_name}] must be a table")
+        from .queries import parse_query_config
+
+        queries[str(query_name)] = parse_query_config(str(query_name), query_data)
+
     return Settings(connections=connections, default_connection=default, budget=budget, state_dir=state_dir,
-                    approval_channel=_approval_channel(table_section(data, "approval")), checks=checks)
+                    approval_channel=_approval_channel(table_section(data, "approval")), checks=checks,
+                    queries=queries)
 
 
 APPROVAL_CHANNELS = ("cli", "elicitation")

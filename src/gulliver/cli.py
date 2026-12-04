@@ -408,6 +408,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--format", choices=["mcp", "openai", "gemini"], default="mcp")
     p.add_argument("--toolset", default="all", help="all, core, pipeline, or a comma list of those and tool names")
 
+    from .cli_extra import add_arguments as extra_arguments
+
+    extra_arguments(sub, _add_sql_args, sorted(DIALECTS))
+
     p = sub.add_parser("mcp", help="Start the MCP server (same as gulliver-mcp)")
     p.add_argument("--http", action="store_true", help="Serve over HTTP instead of stdio")
     p.add_argument("--host", default="127.0.0.1", help="HTTP host to bind when using --http (default: 127.0.0.1)")
@@ -458,7 +462,7 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
 
             files_flags = args.command == "lint" and bool(
                 args.format not in (None, "text", "json") or args.fail_on or args.exclude or args.warn_unused_ignores
-                or args.metadata or args.output or args.baseline or args.write_baseline)
+                or args.metadata or args.output or args.baseline or args.write_baseline or args.compiled)
             if args.command == "fix" and (args.check or args.write):
                 if not args.sql:
                     raise ValueError("gulliver fix --check/--write needs .sql files or folders")
@@ -505,8 +509,10 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
 
             dialect = args.dialect or "duckdb"
             if args.command == "lineage":
-                return _emit(features.lineage_overview(args.models, args.manifest, dialect), args.json)
-            return _emit(features.impact(args.target, args.models, args.manifest, dialect), args.json)
+                return _emit(features.lineage_overview(args.models, args.manifest, dialect, compiled=args.compiled),
+                             args.json)
+            return _emit(features.impact(args.target, args.models, args.manifest, dialect, compiled=args.compiled),
+                         args.json)
         if args.command == "review":
             from .review import cli as review_cli
 
@@ -532,7 +538,8 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
             from . import workload
 
             result = workload.top(settings, source=args.source, connection=conn, days=args.days, limit=args.limit,
-                                  analyze=args.analyze, rank_by=args.rank_by, path=args.path, dialect=args.dialect)
+                                  analyze=args.analyze, rank_by=args.rank_by, path=args.path, dialect=args.dialect,
+                                  indexes=args.indexes)
             if not args.json:
                 text = workload.render_text(result)
                 if getattr(args, "output", None):
@@ -560,7 +567,8 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
                 _write_output(args, result.get("sql"))
             elif args.command == "diff":
                 result = features.diff(settings, args.left, args.right, csv(args.key) or [], connection=conn,
-                                       right_connection=args.right_connection, columns=csv(args.columns))
+                                       right_connection=args.right_connection, columns=csv(args.columns),
+                                       values=args.values, profile=args.profile)
             elif args.command == "incremental":
                 result = features.incremental(settings, _read_sql(args), connection=conn,
                                               time_column=args.time_column, unique_key=csv(args.unique_key),
@@ -637,6 +645,11 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
             else:
                 print(text, end="")
             return 0
+        from .cli_extra import dispatch as extra_dispatch
+
+        handled = extra_dispatch(args, settings, conn, _read_sql, _emit, EXIT)
+        if handled is not None:
+            return handled
         if args.command == "status":
             result = core.status(settings, args.connection)
         elif args.command == "inspect" and (args.sensitive or args.scan):
