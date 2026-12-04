@@ -355,7 +355,7 @@ gulliver tools --format openai   # function definitions for any API</code></pre>
 
 <section id="tools" aria-labelledby="tools-h">
   <p class="eyebrow">TOOLS FOR THE REST OF THE JOURNEY</p><h2 class="sec" id="tools-h">A bigger picture<br>of your pipeline.</h2>
-  <p class="sub">Twenty-one MCP tools in total, each also a CLI command with <code>--json</code>. <code>--toolset core</code> loads only the eight query tools: 15.3 KB of tool schema instead of 48.3 KB. Five tools are new in 0.5.0: explain, profile, query, test and migration lint.</p>
+  <p class="sub">Twenty-two MCP tools in total, each also a CLI command with <code>--json</code>. <code>--toolset core</code> loads only the eight query tools: 15.3 KB of tool schema instead of 51.3 KB. Five tools are new in 0.5.0: explain, profile, query, test and migration lint.</p>
   <div class="tools">
     <div><code>gulliver_impact</code><span>What breaks if you change or drop a column: column-level lineage over SQL models or a dbt manifest, down to the dbt exposures it reaches. Exports as OpenLineage or Mermaid.</span></div>
     <div><code>gulliver_drift</code><span>Columns removed, retyped or added since the last snapshot, and the models they break.</span></div>
@@ -368,6 +368,7 @@ gulliver tools --format openai   # function definitions for any API</code></pre>
     <div><code>gulliver_explain</code><span>Why a query is slow: the plan as findings GX001–GX005 with a next step, and index candidates. On Postgres with hypopg each candidate is tested as a hypothetical index.</span></div>
     <div><code>gulliver_profile</code><span>What a column holds: null share, distinct count, min, max, top values and a histogram in one budget-gated scan, through the result guard.</span></div>
     <div><code>gulliver_query</code><span>Named queries a human saved in <code>gulliver.toml</code>, with typed parameters that are bound, never pasted. Still estimated and gated.</span></div>
+    <div><code>gulliver_verify_answer</code><span>Is the number right? Measures on the real data whether a join repeats or leaves out rows, whether <code>NOT IN</code> meets a NULL, the grain, and the total against a second formulation (GA001–GA008). <code>fail</code> means do not present it.</span></div>
     <div><code>gulliver_test</code><span>Unit-test a model on CSV fixture rows in a private in-memory DuckDB. No connection, no cost.</span></div>
     <div><code>gulliver_migration_lint</code><span>Lint DDL before it runs: locks, table rewrites and dropped or renamed columns, rules GM001–GM012.</span></div>
     <div><code>gulliver lint models/</code><span>Lint every SQL file in CI, dbt Jinja included: SARIF, GitHub, GitLab, JUnit and Markdown output, inline ignores, pre-commit hooks.</span></div>

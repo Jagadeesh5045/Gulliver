@@ -25,6 +25,7 @@ An open-source MCP server and CLI that gives AI agents a dress rehearsal for SQL
   <a href="#install-the-mcp-server">Install</a> ·
   <a href="#auto-fix">Auto-fix</a> ·
   <a href="#guards-for-agents">Guards</a> ·
+  <a href="#verify-the-answer">Verify answers</a> ·
   <a href="#in-ci-and-on-pull-requests">CI</a> ·
   <a href="#how-it-compares">Compare</a> ·
   <a href="#faq">FAQ</a> ·
@@ -106,6 +107,11 @@ Agents also fail in ways that have nothing to do with size. Gulliver guards thos
 | Result guard | Rows with emails, card numbers or API keys land in the model's context, and text in a row can carry instructions. Secrets are masked, personal data is flagged, rows are marked `untrusted: true`. |
 | Runaway guard | An agent re-runs the same expensive query in a loop, or one agent spends the team's daily budget. Loops are stopped, and each agent and session can get its own budget. |
 
+The worst failure is the quiet one: the SQL runs and the number is wrong. A join repeats every order once per
+order line, an inner join leaves out the orders without a customer, `NOT IN` over a list with a NULL keeps
+nothing. `gulliver_verify_answer` measures those traps on the real data before the agent presents the number
+(details in [Verify the answer](#verify-the-answer)).
+
 And for the pipeline around the query (details in [Pipeline tools](#pipeline-tools) and
 [In CI and on pull requests](#in-ci-and-on-pull-requests)):
 
@@ -124,6 +130,7 @@ And for the pipeline around the query (details in [Pipeline tools](#pipeline-too
 | `gulliver_test` | "Does this model still return the right rows?" A unit test on CSV fixture rows in a private in-memory DuckDB: no connection, no cost. [Details](docs/features/model-tests.md) |
 | `gulliver_migration_lint` | "Is this migration safe to run?" DDL checked for locks, table rewrites and dropped or renamed columns (GM001-GM012), ranked by table size with a connection. [Details](docs/features/migrations.md) |
 | `gulliver_query` | Named queries a human defined in `gulliver.toml`, with typed parameters that are bound, never pasted. Still gated, with an estimate and a receipt. [Details](docs/features/queries.md) |
+| `gulliver_verify_answer` | "Is this number right?" Measures the silent traps of an answer on the real data: joins that repeat rows (fan-out, chasm traps) or leave rows out, NOT IN with NULLs, the grain, and the total against a second formulation (GA001-GA008). `fail` = do not present it. [Details](docs/features/verify-answer.md) |
 
 ## Quick start (2 minutes, no warehouse needed)
 
@@ -250,10 +257,10 @@ ready-made function-calling definitions for the OpenAI or Gemini APIs.
 
 ### More of MCP than tools
 
-All 21 tool schemas take about 48.3 KB of the agent's context. `gulliver-mcp --toolset core` loads only the
+All 22 tool schemas take about 51.3 KB of the agent's context. `gulliver-mcp --toolset core` loads only the
 8 query tools (about 15.3 KB); `--toolset pipeline` loads the pipeline tools; a comma list mixes sets and tool
 names. The server also offers resources (`gulliver://rules`, `gulliver://status`, table metadata, receipts),
-prompts (`safe-query-loop`, `refactor-and-prove`, `make-incremental`), progress during a rehearsal, and a typed
+prompts (`safe-query-loop`, `refactor-and-prove`, `make-incremental`, `verified-answer`), progress during a rehearsal, and a typed
 `outputSchema` on every tool.
 
 A human can let approvals happen in the MCP client instead of the terminal: with
@@ -282,7 +289,7 @@ measured in this repository. Open an issue if something here is wrong or out of 
 | Index tuning, health checks | index candidates from the plan and the query history, tested as hypothetical indexes with hypopg on Postgres; no health checks | – | ✓ | Postgres observability tools | opt-in health check | – | – |
 | Lineage, data diff, drift, incremental, quality checks | ✓ | – | – | – | – | – | lineage and many more tools |
 | Engines | DuckDB, Postgres (tested in CI); BigQuery, Snowflake (beta, tested with fakes) | BigQuery, Snowflake, Databricks | Postgres | many | Postgres, MySQL, MariaDB, SQL Server, Oracle, SQLite | Supabase Postgres | about 10 warehouses |
-| Tool schema in the agent's context | 21 tools, 48.3 KB; `--toolset core` 15.3 KB | 4 tools | 9 tools | ≈19k tokens for 28 tools (measured by DBHub) | ≈1.4k tokens (its own claim) | ≈19k tokens (measured by DBHub) | 100+ tools |
+| Tool schema in the agent's context | 22 tools, 51.3 KB; `--toolset core` 15.3 KB | 4 tools | 9 tools | ≈19k tokens for 28 tools (measured by DBHub) | ≈1.4k tokens (its own claim) | ≈19k tokens (measured by DBHub) | 100+ tools |
 | Open source | ✓ MIT | ✓ MIT | ✓ MIT | ✓ | ✓ | ✓ | ✓ MIT |
 
 **SQL in CI and on pull requests**
@@ -466,6 +473,38 @@ when that matters. On DuckDB a system sample takes whole 2,048-row vectors and i
 so `--method auto` always uses bernoulli on DuckDB (a local scan costs nothing); on BigQuery and Snowflake it keeps
 the cheap system sample for tables of a million rows or more. Extrapolating 10x always has uncertainty; Gulliver shows it instead of hiding it. Databricks,
 ClickHouse and Spark are not supported yet.
+
+## Verify the answer
+
+Text-to-SQL goes wrong without an error: wrong joins, the wrong counting object, fan traps and chasm traps that
+double count. `gulliver verify-answer` (MCP `gulliver_verify_answer`) takes the SQL the agent wrote and measures
+each trap on the real data, in budget-gated statements that return counts only:
+
+```console
+$ gulliver --dsn demo.duckdb verify-answer "select u.country, sum(e.amount) as revenue from users u
+    join events e on e.user_id = u.user_id
+    join events p on p.user_id = u.user_id and p.event_type = 'cart'
+    where e.event_type = 'buy' group by u.country"
+fail: Do not trust this answer yet: 99,994 of 100,000 users u rows (>99.9%) match more than one events p row
+(up to 32) in the main query, so SUM(e.amount) counts them up to 32 times (1,150,426 extra rows).
+  fix (GA001): Aggregate events p to one row per join value in a subquery or CTE before the join, or use EXISTS
+  when events p only filters the rows. COUNT(DISTINCT ...) only fixes counts, not sums.
+```
+
+| Rule | Trap |
+|---|---|
+| GA001 | a join repeats the rows a `SUM`, `AVG` or `COUNT(col)` adds up (measured under the full join condition, so validity-range joins are right) |
+| GA002 | `COUNT(*)` where every table's rows repeat (chasm trap); otherwise the evidence names the table it counts |
+| GA003 | an inner join leaves out rows with no partner or a NULL join value |
+| GA004 | a `WHERE` condition on the optional side turns a `LEFT JOIN` into an inner join |
+| GA005 | `NOT IN (subquery)` where the subquery returns a NULL, so nothing passes |
+| GA006 | more than one answer row per `--grain` value, or NULL grain values |
+| GA007 | the answer's total differs from `--expect` or from an independent `--against` query |
+| GA008 | a join it cannot measure (said, not guessed) |
+
+`status: fail` (exit 4) means: do not present the number; each finding has a `fix`. The `evidence` lines are what
+the agent shows with the answer. The `verified-answer` MCP prompt walks an agent through it. Tested end to end on
+DuckDB; on the other engines the statements are checked to parse. [Details](docs/features/verify-answer.md)
 
 ## Pipeline tools
 
@@ -961,6 +1000,7 @@ gulliver mcp [--http] [--host HOST] [--port N] [--allowed-host NAME] [--toolset 
 gulliver explain SQL [--analyze] [--no-indexes]   the plan as findings (GX001-GX005) and index candidates; --analyze only inside the gate
 gulliver profile TARGET [--where W] [--columns a,b] [--top-k 5] [--bins 10] [--max-columns 30]   column profile in one gated scan
 gulliver query [NAME] [-p NAME=VALUE]... [--params-json JSON] [--max-rows N] [--limit 20] [--offset 0]   named queries from gulliver.toml
+gulliver verify-answer SQL [--grain a,b] [--total COL --expect N | --against SQL] [--tolerance 0] [--max-checks 8]   traps in an answer, measured (GA001-GA008)
 gulliver inspect --search TEXT [--detail names|summary|columns] [--limit 25] [--offset 0]   find tables by table or column name
 gulliver lint PATH... | lineage | impact ... --compiled DIR   read dbt's compiled SQL (target/compiled) when a model has it
 gulliver diff ... [--values N] [--profile]   left vs right values for N changed keys (0-20), and a profile of both sides
@@ -978,7 +1018,7 @@ Receipt-list filters combine. If nothing matches, the message names only the sup
 
 Exit codes: `0` ok, `1` error, `2` blocked (also: a lint finding at `--fail-on`, a rewrite found by
 `fix --check`, a review that says do not merge), `3` needs rehearsal or approval, `4` a check failed (data
-checks, `selftest`, `audit verify`).
+checks, `selftest`, `audit verify`, `verify-answer`).
 
 SQL can be an argument, `-f file.sql`, or `-` for stdin. For `translate`, `preflight`, `rehearse`, `run`,
 and `incremental`, pass a SQL file with `-f`.

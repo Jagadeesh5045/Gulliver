@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- `gulliver verify-answer SQL` (MCP `gulliver_verify_answer`, prompt `verified-answer`) checks the answer of a query for the silent traps that make text-to-SQL wrong while it still runs, and measures each one on the real data: GA001 a join repeats the rows a `SUM`, `AVG` or `COUNT(col)` adds up (fan-out, measured under the full join condition, so validity-range joins are right, and per `GROUP BY` group), GA002 `COUNT(*)` where every table's rows repeat (chasm trap; otherwise the evidence names the table `COUNT(*)` counts), GA003 an inner join leaves out rows with no partner or a NULL join value, GA004 a `WHERE` condition turns a `LEFT JOIN` into an inner join, GA005 `NOT IN` over a subquery that returns NULL, GA006 more than one row per `--grain` value, GA007 the answer's total (`--total COL`) differs from `--expect N` or an independent `--against` query (with `--tolerance`), and GA008 a join it cannot measure. It analyses the main query, every CTE and every subquery. Each measuring statement returns counts only and goes through the budget gate (estimate, approval, loop guard, ledger); one that may not run is listed in `not_checked`, and `--max-checks` (0-20, default 8) caps them. A total is refused when the policy masks or denies the column. The result has `verdict`, `evidence` lines to show with the answer, findings with a `fix`, `queries_run`, `cost_usd` and a receipt; `status: fail` (exit 4) means do not present the number. Tested end to end on DuckDB; on Postgres, BigQuery and Snowflake the statements are checked to parse. See [docs/features/verify-answer.md](docs/features/verify-answer.md).
+
 ## 0.5.0 - 2026-12-04
 
 ### Fixed

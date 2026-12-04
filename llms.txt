@@ -33,6 +33,7 @@ real table (DuckDB, BigQuery, Snowflake or Postgres), especially when you do not
 | `gulliver_explain` | `gulliver explain "SQL" [--analyze] --json` | read the query plan as findings (GX001-GX005) and get index candidates; `--analyze` executes the query and only runs inside the budget gate |
 | `gulliver_profile` | `gulliver profile table [--where ...] --json` | see what columns hold (nulls, distinct, min/max, top values, histogram) in one budget-checked scan |
 | `gulliver_query` | `gulliver query [NAME -p k=v] --json` | list or run the named, parameterized queries a human defined in `gulliver.toml` |
+| `gulliver_verify_answer` | `gulliver verify-answer "SQL" [--grain a,b] [--total COL --against SQL] --json` | before presenting a number: measure joins that repeat or leave out rows, NOT IN with NULLs, the grain and a reconciled total (GA001-GA008; `fail` = do not present it, apply each `fix`, show the `evidence` lines) |
 | `gulliver_inspect` with `search` | `gulliver inspect --search TEXT --detail names\|summary\|columns [--offset N] --json` | find tables by table or column name; ask for names first, then more detail |
 | `gulliver_diff` with `values` / `profile` | `gulliver diff ... --values 5 --profile` | see left vs right values for a few changed keys (guarded) and a column profile of both sides |
 | `gulliver_top` with `indexes: true` | `gulliver top --indexes --json` | index candidates priced by the share of the workload they could help |
@@ -44,7 +45,7 @@ real table (DuckDB, BigQuery, Snowflake or Postgres), especially when you do not
 MCP resources and prompts, for clients that support them: `gulliver://rules` (the loop, status values and this
 server's budget), `gulliver://status`, `gulliver://connections/{c}/tables[/{t}]`, `gulliver://receipts/{id}`,
 `gulliver://calibration` (observed rehearsal range coverage, same as `gulliver calibration --json`);
-prompts `safe-query-loop`, `refactor-and-prove`, `make-incremental`. A human can start the server with
+prompts `safe-query-loop`, `refactor-and-prove`, `make-incremental`, `verified-answer`. A human can start the server with
 `gulliver-mcp --toolset core` (or `pipeline`) to load fewer tools.
 
 ## The loop
