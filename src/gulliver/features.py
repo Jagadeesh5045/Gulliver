@@ -117,12 +117,15 @@ def _models(models_dir: str | None, manifest: str | None) -> dict[str, lineage.M
 
 
 def lineage_overview(models_dir: str | None = None, manifest: str | None = None,
-                     dialect: str = "duckdb") -> dict[str, Any]:
+                     dialect: str = "duckdb", fmt: str | None = None,
+                     namespace: str | None = None) -> dict[str, Any]:
     try:
         models = _models(models_dir, manifest)
     except (ValueError, FileNotFoundError, json.JSONDecodeError) as exc:
         return _error(str(exc), getattr(exc, "next_step", "Fix the problem above and try again."))
     graph = lineage.build(models, dialect)
+    if fmt in ("openlineage", "mermaid"):  # explicit export formats; the default result below is unchanged
+        return _lineage_export(models, graph, fmt, namespace)
     sources = sorted({t for m in models.values() for t in m.tables if t not in models})
     return {"status": "ok" if not graph["errors"] else "warn", "models": [m.summary() for m in models.values()],
             "sources": sources, "edges": graph["edges"], "cycles": graph["cycles"], "errors": graph["errors"],
@@ -157,7 +160,7 @@ def impact(target: str, models_dir: str | None = None, manifest: str | None = No
         step = "Nothing downstream uses it in these models."
     if graph["errors"]:
         step += " Some models could not be parsed; see errors."
-    return {
+    out = {
         "status": status,
         "target": {"table": table, "column": None if column == "*" else column},
         "affected": result["affected"],
@@ -165,6 +168,50 @@ def impact(target: str, models_dir: str | None = None, manifest: str | None = No
         "errors": graph["errors"],
         "next_step": step,
     }
+    if manifest:
+        _add_exposures(out, manifest, table, table in models)
+    return out
+
+
+def _add_exposures(out: dict[str, Any], manifest: str, table: str, is_model: bool) -> None:
+    """dbt exposures (dashboards, ...) that read the target or a model it affects, with their owners."""
+    from . import exposures
+
+    try:
+        known = exposures.parse(exposures.read_manifest(manifest))
+    except (OSError, ValueError):
+        return
+    if not known:
+        return
+    below = [a["model"] for a in out["affected"]]
+    hit = exposures.reached(known, [*below, table]) if is_model else exposures.reached(known, below, [table])
+    out["exposures"] = hit["exposures"]
+    if hit["truncated"]:
+        out["exposures_total"] = hit["count"]
+    if hit["count"]:
+        out["status"] = "warn"
+        names = "; ".join(exposures.describe(x) for x in hit["exposures"][:3])
+        more = f" (+{hit['count'] - 3} more)" if hit["count"] > 3 else ""
+        out["next_step"] = (f"This reaches {hit['count']} exposure(s): {names}{more}. Tell their owners before "
+                            "the change. " + out["next_step"])
+
+
+def _lineage_export(models: dict[str, lineage.Model], graph: dict[str, Any], fmt: str,
+                    namespace: str | None) -> dict[str, Any]:
+    from . import lineage_export
+
+    try:
+        out = (lineage_export.openlineage(models, graph["order"], namespace) if fmt == "openlineage"
+               else lineage_export.mermaid(models))
+    except ValueError as exc:
+        return _error(str(exc), "Pass a namespace such as 'warehouse' or 'postgres://host:5432'.")
+    if fmt == "openlineage":
+        step = "Send each item of events to your OpenLineage backend (POST /api/v1/lineage)."
+    else:
+        step = "Paste mermaid into a ```mermaid block of a README or a PR comment."
+    if out["truncated"]:
+        step += " The export was cut to its size cap; export a sub-folder of the models for the rest."
+    return {"status": "ok" if not graph["errors"] else "warn", **out, "errors": graph["errors"], "next_step": step}
 
 
 # -- schema snapshot and drift -------------------------------------------------------------

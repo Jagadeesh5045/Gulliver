@@ -144,6 +144,12 @@ def _print_human(result: dict[str, Any]) -> None:
             cols = ", ".join(a["columns"]) or "(whole model / filters)"
             star = " [SELECT *]" if a.get("select_star") else ""
             print(f"  {'  ' * (a['depth'] - 1)}{a['model']}: {cols}{star}  <- {', '.join(a['via'])}")
+        if result.get("exposures"):
+            from .exposures import describe
+
+            print(f"Exposures reached ({result.get('exposures_total', len(result['exposures']))}):")
+            for x in result["exposures"]:
+                print(f"  {describe(x)}  <- {', '.join(x['via'])}")
         print(f"\nnext: {result.get('next_step', '')}")
         return
     if "strategy" in result:
@@ -311,6 +317,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("lineage", help="Model graph and column lineage of a folder of SQL models")
     models_args(p, sorted(DIALECTS))
+    p.add_argument("--format", choices=["openlineage", "mermaid"], default=None,
+                   help="Export instead: OpenLineage events (one JSON object per line) or a Mermaid graph")
+    p.add_argument("--namespace", default=None, help="OpenLineage namespace for jobs and datasets (default gulliver)")
 
     p = sub.add_parser("impact", help="What breaks downstream if a table or column changes")
     p.add_argument("target", help="table or table.column, e.g. raw.events.user_id")
@@ -505,7 +514,16 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
 
             dialect = args.dialect or "duckdb"
             if args.command == "lineage":
-                return _emit(features.lineage_overview(args.models, args.manifest, dialect), args.json)
+                result = features.lineage_overview(args.models, args.manifest, dialect, fmt=args.format,
+                                                   namespace=args.namespace)
+                if args.format and not args.json and result.get("status") in ("ok", "warn"):
+                    if args.format == "mermaid":
+                        print(result["mermaid"], end="")
+                    else:
+                        for event in result["events"]:
+                            print(json.dumps(event, separators=(",", ":")))
+                    return EXIT.get(str(result.get("status")), 1)
+                return _emit(result, args.json)
             return _emit(features.impact(args.target, args.models, args.manifest, dialect), args.json)
         if args.command == "review":
             from .review import cli as review_cli

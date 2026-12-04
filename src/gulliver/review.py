@@ -23,7 +23,7 @@ import sqlglot
 from sqlglot import exp
 from sqlglot.errors import SqlglotError
 
-from . import __version__, lineage
+from . import __version__, lineage, review_project
 from .config import ConfigError, Settings, find_config_file, read_config_file, table_section
 from .engines import DIALECTS, EngineError, dialect_for
 from .lint import lint
@@ -37,7 +37,7 @@ MAX_MARKDOWN = 60_000  # GitHub comments stop at 65,536 characters
 # A model is meant to return all of its rows, so "no LIMIT" is not a finding here.
 SKIP_RULES = frozenset({"GV002"})
 FLAG_KINDS = ("cost", "breaking", "breaking_with_downstream", "new_lint_error", "new_lint_warning", "superlinear",
-              "not_compiled")
+              "not_compiled", "project_rule", "exposure")
 ACCURACY_ORDER = ["exact", "upper_bound", "heuristic", "unknown"]
 CLAUSES = {"with": "WITH (CTEs)", "with_": "WITH (CTEs)", "from": "FROM", "from_": "FROM", "joins": "JOIN",
            "where": "WHERE", "group": "GROUP BY", "having": "HAVING", "qualify": "QUALIFY", "distinct": "DISTINCT",
@@ -55,6 +55,7 @@ class Policy:
     ignore_below_bytes: int = 1024**3      # small scans never trip max_increase_pct
     fail_on: tuple[str, ...] = ("cost", "breaking_with_downstream", "new_lint_error", "superlinear")
     ref_schema: str = ""                   # {{ ref('x') }} -> <ref_schema>.x when estimating (like dbt --defer)
+    project_rules: bool = True             # GP001+ on changed models, when a dbt manifest of the branch is given
 
     @classmethod
     def from_mapping(cls, data: dict[str, Any]) -> Policy:
@@ -73,6 +74,11 @@ class Policy:
                 values[key] = tuple(k for k in kinds if k != "none")
                 continue
             default = getattr(cls, key)
+            if isinstance(default, bool):
+                if not isinstance(value, bool):
+                    raise ConfigError(f"[review] {key}={value!r} must be true or false")
+                values[key] = value
+                continue
             try:
                 values[key] = type(default)(value)
             except (TypeError, ValueError) as exc:
@@ -410,7 +416,8 @@ def _has_data(settings: Settings | None, connection: str | None) -> bool:
 def review(settings: Settings | None, base: str = "origin/main", head: str = "HEAD", models_dir: str | None = None,
            manifest_base: str | None = None, manifest_head: str | None = None, connection: str | None = None,
            rehearse: bool = False, policy: Policy | None = None, dialect: str | None = None,
-           repo: str | None = None, config_path: str | None = None) -> dict[str, Any]:
+           repo: str | None = None, config_path: str | None = None,
+           manifest: str | None = None) -> dict[str, Any]:
     from .core import _error
 
     try:
@@ -432,6 +439,12 @@ def review(settings: Settings | None, base: str = "origin/main", head: str = "HE
         return _error(f"git: {exc}", "Run review inside a git checkout and check the --base and --head refs.")
     if "status" in collected:
         return collected
+    if manifest and not manifest_head:  # git mode: the branch's dbt manifest, for project rules and exposures
+        try:
+            _read_review_manifest(manifest, "project")
+        except ValueError as exc:
+            return _error(str(exc), "Pass the dbt target/manifest.json of the branch with --manifest.")
+    collected["project_manifest"] = manifest_head or manifest
     return _review(settings if use_engine else None, connection, rehearse, policy, dialect, collected)
 
 
@@ -636,6 +649,7 @@ def _review(settings: Settings | None, connection: str | None, rehearse: bool, p
                 flag(kind, name, f"{name}: new {f['severity']} {f['rule']} {f['name']}: {f['message']}")
         entries.append(entry)
 
+    review_project.apply(collected, entries, head_models, policy, flag, notes)  # GP rules, exposures (manifest)
     totals: dict[str, Any] | None = None
     if estimator is not None and entries:
         totals = estimator.totals(notes)
@@ -644,7 +658,8 @@ def _review(settings: Settings | None, connection: str | None, rehearse: bool, p
     elif rehearse and entries:
         notes.append("Rehearsal needs a connection with data (--dsn or a connection in gulliver.toml); skipped.")
 
-    return _finish(collected, entries, flags, totals, policy, notes, dialect, settings is not None, rehearse)
+    return review_project.finish(
+        _finish(collected, entries, flags, totals, policy, notes, dialect, settings is not None, rehearse))
 
 
 def _worst(accuracies: list[str]) -> str:
@@ -898,6 +913,7 @@ def render_markdown(result: dict[str, Any], details: bool = True) -> str:
     others = [f for f in result["flags"] if not f["blocks"]]
     if others:
         lines += ["**Worth a look**", ""] + [f"- `{f['kind']}` {f['message']}" for f in others] + [""]
+    lines += review_project.markdown(result)
     if result["models"]:
         lines += ["| Model | Change | Downstream | Scan per run | $ per month | New lint | Growth |",
                   "|---|---|---|---|---|---|---|"]
@@ -910,7 +926,7 @@ def render_markdown(result: dict[str, Any], details: bool = True) -> str:
         lines.append("")
     if details:
         for e in result["models"]:
-            if e["classification"] == "cosmetic" and not e["lint"]["introduced"]:
+            if e["classification"] == "cosmetic" and not e["lint"]["introduced"] and not e.get("project_rules"):
                 continue
             lines += [f"<details><summary><code>{e['model']}</code> ({e['path']}): {e['classification']}</summary>", ""]
             lines += [f"- {r}" for r in e["reasons"]]
@@ -924,6 +940,7 @@ def render_markdown(result: dict[str, Any], details: bool = True) -> str:
                 lines.append(f"- new lint **{f['severity']}** {f['rule']} {f['name']}: {f['message']} Fix: {f['fix']}")
             if e["lint"]["fixed"]:
                 lines.append("- lint fixed: " + ", ".join(e["lint"]["fixed"]))
+            lines += review_project.model_lines(e)
             c = e.get("cost") or {}
             if "error" in c:
                 lines.append(f"- cost: {c['note']}: {c['error']}")
@@ -959,6 +976,8 @@ def add_arguments(p: Any) -> None:
     p.add_argument("--models", help="Folder with SQL models inside the git repository")
     p.add_argument("--manifest-base", help="dbt manifest.json of the base (production) instead of git")
     p.add_argument("--manifest-head", help="dbt manifest.json of the branch")
+    p.add_argument("--manifest", help="With --models: dbt manifest.json of the branch, for the project rules "
+                                      "(GP001+) and the exposures the change reaches")
     p.add_argument("--rehearse", action="store_true", help="Also run changed models on 1%% and 3%% samples")
     p.add_argument("--dialect", default=None, choices=sorted(DIALECTS),
                    help="duckdb, postgres, bigquery or snowflake (default: connection's)")
@@ -986,7 +1005,8 @@ def cli(args: Any) -> int:
         settings = load_settings(config_path=args.config, dsn=args.dsn)
         result = review(settings, base=args.base or default_base(), head=args.head, models_dir=args.models,
                         manifest_base=args.manifest_base, manifest_head=args.manifest_head,
-                        connection=args.connection, rehearse=args.rehearse, policy=policy, dialect=args.dialect)
+                        connection=args.connection, rehearse=args.rehearse, policy=policy, dialect=args.dialect,
+                        manifest=args.manifest)
     except ConfigError as exc:
         result = {"status": "error", "error": str(exc), "next_step": "Fix gulliver.toml or the flags."}
     markdown = render_markdown(result)

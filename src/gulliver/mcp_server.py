@@ -313,10 +313,14 @@ def _register_feature_tools(server: Any) -> None:
         models_dir: MODELS = None,
         manifest: MANIFEST = None,
         dialect: DIALECT = "duckdb",
+        format: Annotated[Literal["summary", "openlineage", "mermaid"],
+                          Field(description="Without target: summary (default), OpenLineage events, or a "
+                                            "Mermaid graph. Both exports are size-capped (truncated says "
+                                            "so).")] = "summary",
     ) -> ToolResult:
         try:
             if not target:
-                return features.lineage_overview(models_dir, manifest, dialect)
+                return features.lineage_overview(models_dir, manifest, dialect, fmt=format)
             return features.impact(target, models_dir, manifest, dialect)
         except Exception as exc:
             return {"status": "error", "error": str(exc), "next_step": "Check the models path."}
@@ -490,10 +494,14 @@ def _register_review_tool(server: Any) -> None:
         rehearse: Annotated[bool, Field(description="Also run changed models on 1% and 3% samples (budget-checked; "
                                                     "costs money on billed engines).")] = False,
         markdown: Annotated[bool, Field(description="Also return the PR-comment markdown.")] = False,
+        manifest: Annotated[str | None, Field(description="With models_dir: dbt manifest.json of the branch, for "
+                                                          "the project rules (GP001+: tests, docs) and the "
+                                                          "exposures (dashboards, owners) the change "
+                                                          "reaches.")] = None,
     ) -> dict[str, Any]:
         return _guard(review.for_agent, markdown=markdown, base=base, head=head, models_dir=models_dir,
                       manifest_base=manifest_base, manifest_head=manifest_head, connection=connection,
-                      rehearse=rehearse, config_path=_ARGS["config"])
+                      rehearse=rehearse, config_path=_ARGS["config"], manifest=manifest)
 
 
 def tool_schemas(toolset: str | None = None) -> list[dict[str, Any]]:
