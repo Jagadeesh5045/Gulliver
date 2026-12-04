@@ -331,6 +331,13 @@ class DuckDBEngine(Engine):
         return ExecResult(columns=columns, preview=preview, rows=total, elapsed_s=elapsed,
                           bytes_processed=None, cost_usd=0.0, truncated=total > len(preview))
 
+    def query_column_types(self, sql: str) -> dict[str, str] | None:
+        try:
+            cursor = self.con.execute(f"SELECT * FROM ({sql}) AS gv_q LIMIT 0")
+            return {str(d[0]).lower(): str(d[1]) for d in (cursor.description or [])}
+        except Exception:  # the diff itself reports a query that does not run
+            return None
+
     def sample_clause(self, fraction: float, seed: int, method: str) -> str:
         from ..sampling import percent_text
 

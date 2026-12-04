@@ -230,7 +230,27 @@ def _resolve_explicit_config(raw: str | os.PathLike[str]) -> Path:
     return path
 
 
+_LOADED_CONFIG_FILES: set[str] = set()
+
+
+def loaded_config_files() -> set[str]:
+    """Real paths (case-normalised) of every config file this process has used, plus GULLIVER_CONFIG. The
+    read-only gate refuses SQL that reads them: they hold DSNs and passwords."""
+    out = set(_LOADED_CONFIG_FILES)
+    env_config = os.environ.get("GULLIVER_CONFIG")
+    if env_config:
+        out.add(os.path.normcase(os.path.realpath(env_config)))
+    return out
+
+
 def find_config_file(explicit: str | os.PathLike[str] | None = None) -> Path | None:
+    path = _find_config_file(explicit)
+    if path is not None:
+        _LOADED_CONFIG_FILES.add(os.path.normcase(os.path.realpath(path)))
+    return path
+
+
+def _find_config_file(explicit: str | os.PathLike[str] | None = None) -> Path | None:
     if explicit:
         return _resolve_explicit_config(explicit)
     env_config = os.environ.get("GULLIVER_CONFIG")

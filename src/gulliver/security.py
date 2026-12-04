@@ -339,7 +339,69 @@ def _place(full: str, policy: SecurityPolicy, base: str) -> tuple[bool, str | No
     return inside, hidden
 
 
+# Files that hold credentials by convention. They are refused by name even inside an allowed folder: the working
+# folder is allowed by default, and that is where gulliver.toml (DSNs, passwords) and env files live.
+_SECRET_FILE_PATTERNS = ("gulliver.toml", "gulliver.*.toml", "*.env", "env", "*.pem", "*.key", "*.p12", "*.pfx",
+                         "*.tfvars", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "credentials.json",
+                         "secrets.toml", "secrets.json", "secrets.yaml", "secrets.yml")
+
+
+def _secret_name(name: str) -> bool:
+    low = name.strip().lower()
+    return any(fnmatch.fnmatchcase(low, pattern) for pattern in _SECRET_FILE_PATTERNS)
+
+
+def _secret_file(path: str, resolved: str | None = None) -> str | None:
+    """Why this file is refused as a credentials file, or None. `resolved` is the real path (symlinks followed);
+    without it only the name is checked (offline lint)."""
+    from .config import loaded_config_files
+
+    names = [os.path.basename(path.rstrip("\\/").replace("\\", "/"))]
+    if resolved is not None:
+        names.append(os.path.basename(resolved))
+        if os.path.normcase(resolved) in loaded_config_files():
+            return "it is the Gulliver config file, which holds connection credentials"
+    if any(_secret_name(n) for n in names):
+        return "files with this name hold credentials or Gulliver's own config"
+    return None
+
+
 def check_path(raw: str, policy: SecurityPolicy) -> Violation | None:
+    hit = _check_path(raw, policy)
+    if hit is not None:
+        return hit
+    return _check_secret_path(raw, policy)
+
+
+def _check_secret_path(raw: str, policy: SecurityPolicy) -> Violation | None:
+    """A local path that passed the folder checks may still be a credentials file (gulliver.toml, *.env, keys)."""
+    text = raw.strip()
+    if text.lower().startswith("file://"):
+        text = text[len("file://"):]
+    if _SCHEME.match(text):
+        return None
+    expanded = os.path.expanduser(text)
+    is_glob = any(ch in expanded for ch in _GLOB)
+    candidates: list[tuple[str, str | None]] = []
+    if policy.allowed_paths is None:
+        candidates.append((expanded, None))
+    else:
+        base = policy.base_dir or os.getcwd()
+        full = os.path.join(base, expanded)
+        if is_glob:
+            candidates.append((expanded, None))   # '[g]ulliver.toml' is not a name, but 'x/*/gulliver.toml' is
+            candidates.extend((m, os.path.realpath(m)) for m in _glob_matches(full))
+        else:
+            candidates.append((expanded, os.path.realpath(full)))
+    for path, resolved in candidates:
+        why = _secret_file(path, resolved)
+        if why:
+            what = f"reads '{raw}'" + (f", which matches '{os.path.basename(path)}'" if path != expanded else "")
+            return Violation("GS004", f"{what}; {why}. Read the tables or data files directly.", raw)
+    return None
+
+
+def _check_path(raw: str, policy: SecurityPolicy) -> Violation | None:
     text = raw.strip()
     if text.lower().startswith("file://"):
         text = text[len("file://"):]

@@ -261,6 +261,15 @@ def translate(settings: Settings | None, sql: str, target: str, source: str = "d
 
 
 # -- data diff -------------------------------------------------------------------------------
+def _type_differences(left: dict[str, str] | None, right: dict[str, str] | None,
+                      columns: list[str]) -> list[dict[str, str]]:
+    """Compared columns whose type differs between the sides (same engine only; [] when a side is unknown)."""
+    if not left or not right:
+        return []
+    return [{"column": c, "left": left[c], "right": right[c]} for c in columns
+            if c in left and c in right and left[c].upper() != right[c].upper()]
+
+
 def diff(settings: Settings, left_sql: str, right_sql: str, key: list[str], connection: str | None = None,
          right_connection: str | None = None, columns: list[str] | None = None,
          buckets: int = diffing.DEFAULT_BUCKETS, max_keys: int = 20) -> dict[str, Any]:
@@ -293,6 +302,16 @@ def diff(settings: Settings, left_sql: str, right_sql: str, key: list[str], conn
             only_l, only_r = sorted(set(lcols) - set(rcols)), sorted(set(rcols) - set(lcols))
             if only_l or only_r:
                 result["column_differences"] = {"only_in_left": only_l, "only_in_right": only_r}
+            if lconn.engine == rconn.engine:
+                type_differences = _type_differences(left.query_column_types(left_sql),
+                                                     right.query_column_types(right_sql), compare_cols)
+                if type_differences:
+                    result["type_differences"] = type_differences
+                    result["notes"] = [
+                        "Values are compared as text, so 1 and '1' (or true and 'true') count as equal. The "
+                        "column type differs in: "
+                        + ", ".join(f"{d['column']} ({d['left']} vs {d['right']})" for d in type_differences[:10])
+                        + (" ..." if len(type_differences) > 10 else "") + "."]
             if lconn.engine != rconn.engine:
                 result["notes"] = ["Cross-engine diff compares values as text; numbers and timestamps may be "
                                    "formatted differently. Cast or round them in both queries if they show up "
@@ -308,6 +327,18 @@ def diff(settings: Settings, left_sql: str, right_sql: str, key: list[str], conn
             if not summary["buckets_different"]:
                 result.update(status="ok", identical=True, cost_usd=round(cost, 6),
                               next_step="Identical: same keys and same values in the compared columns.")
+                if (only_l or only_r) and not columns:
+                    # the caller did not pick the columns, so a column that exists on one side only is a difference
+                    extra = "; ".join(f"only in {side}: {', '.join(names[:10])}{' ...' if len(names) > 10 else ''}"
+                                      for side, names in (("left", only_l), ("right", only_r)) if names)
+                    result.update(status="warn", identical=False, shared_columns_identical=True,
+                                  next_step=f"Not identical: the column sets differ ({extra}). The rows match in "
+                                            "the columns both sides have. Make the columns equal, or pass "
+                                            "`columns` to compare only the ones you mean.")
+                elif result.get("type_differences"):
+                    result.update(status="warn",
+                                  next_step="Same keys and same values as text, but column types differ (see "
+                                            "type_differences). Cast the columns if the type must match.")
             else:
                 differing = summary["buckets_different"]
                 row_budget = 20_000

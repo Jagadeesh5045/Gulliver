@@ -139,7 +139,9 @@ def category_from_name(name: str) -> str | None:
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+'-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")
 PHONE_RE = re.compile(r"\+[1-9]\d{7,14}")
 IBAN_RE = re.compile(r"[A-Z]{2}\d{2}[A-Z0-9]{11,30}")
-JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")
+# Every quantifier that a new match attempt can re-scan is bounded, so a long cell is scanned in linear time
+# (an unbounded header or URL scheme made `repeat('a', 200000)` take half a minute).
+JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,4096}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")
 API_KEY_RE = re.compile(
     r"(?<![A-Za-z0-9])(?:"
     r"sk-(?:ant-|proj-|live-)?[A-Za-z0-9_-]{20,}"
@@ -156,7 +158,7 @@ API_KEY_RE = re.compile(
     r")(?![A-Za-z0-9])")
 PRIVATE_KEY_RE = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)")
 CREDENTIAL_URL_RE = re.compile(
-    r"[A-Za-z][A-Za-z0-9+.-]*://[^:@/\s]+:[^@/\s]+@[A-Za-z0-9_.-]+(?::\d+)?(?:/[^\s\"'<>()]*[^\s.,;:!?\"'<>()])?"
+    r"[A-Za-z][A-Za-z0-9+.-]{0,31}://[^:@/\s]+:[^@/\s]+@[A-Za-z0-9_.-]+(?::\d+)?(?:/[^\s\"'<>()]*[^\s.,;:!?\"'<>()])?"
 )
 SECRET_SHAPES = (
     ("private_key", PRIVATE_KEY_RE),
@@ -637,7 +639,8 @@ def output_columns(tree: exp.Expression, dialect: str, table_info: dict[str, Any
 
     def attempt(schema: dict[str, dict[str, str]] | None) -> Any:
         try:
-            return sqlglot_lineage(None, tree.copy(), schema, dialect=dialect)
+            # trim_selects=False: trimming deep-copies the whole SELECT once per output column (quadratic)
+            return sqlglot_lineage(None, tree.copy(), schema, dialect=dialect, trim_selects=False)
         except Exception:  # sqlglot raises many error types on unusual SQL
             return None
 

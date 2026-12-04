@@ -173,5 +173,9 @@ class Engine(ABC):
         """Output column names of a query without reading data."""
         return self.execute(f"SELECT * FROM ({sql}) AS gv_q LIMIT 0", preview_rows=0).columns
 
+    def query_column_types(self, sql: str) -> dict[str, str] | None:
+        """Lower-cased output column name -> type name of a query, or None when the engine cannot say cheaply."""
+        return None
+
     def describe(self) -> dict[str, Any]:
         return {"engine": self.name, "dialect": self.dialect, "billed": self.billed, "read_only": self.read_only}
