@@ -38,7 +38,7 @@ from sqlglot import exp
 
 from . import guard
 from .config import ConfigError, Settings
-from .core import _engine, _error, _fmt_usd, _store, _table_infos
+from .core import _engine, _error, _fmt_usd, _scrubbed, _store, _table_infos
 from .engines import Engine, EngineError, dialect_for
 from .security import policy_for
 from .sqlsafety import classify, sql_fingerprint
@@ -57,8 +57,13 @@ DEFAULT_CHECKS = 8
 MAX_CHECKS = 20
 MAX_GRAIN = 16
 FLOAT_EPS = 1e-9          # relative difference that still counts as equal (floating point sums)
+MAX_JOINS = 64            # joins in the whole query that are analysed; a larger query is refused before analysis
+MAX_SELECTS = 200         # SELECTs (main query, CTEs, subqueries) in the whole query
+MAX_LIST = 50             # findings, evidence lines, not_checked entries and notes kept in the result
+MAX_SQL_TEXT = 4000       # characters of each check's measuring SQL kept in the result
 PURPOSE = "verify_answer"
 _PROTECTED = ("deny", "mask", "hash", "last4")
+_PASSED = ("no_repeats", "no_nulls", "holds", "match")
 
 
 def _immune_types() -> tuple[type, ...]:
@@ -68,7 +73,8 @@ def _immune_types() -> tuple[type, ...]:
 
 
 _IMMUNE = _immune_types()   # a repeated row cannot change these aggregates
-_NULL_TOLERANT = tuple(getattr(exp, n) for n in ("Coalesce", "Case", "If", "Nvl2", "Or")
+# can be true for a NULL: COALESCE, CASE, OR, and IS [NOT] DISTINCT FROM (NULL IS DISTINCT FROM 'x' is true)
+_NULL_TOLERANT = tuple(getattr(exp, n) for n in ("Coalesce", "Case", "If", "Nvl2", "Or", "NullSafeEQ", "NullSafeNEQ")
                        if isinstance(getattr(exp, n, None), type))
 
 
@@ -156,6 +162,7 @@ class _Join:
     text: str
     cross: list[exp.Expression] = field(default_factory=list)
     made_inner: bool = False
+    rejected: set[str] = field(default_factory=set)   # FULL join: sides ("prior", "joined") whose NULLs WHERE drops
 
 
 @dataclass
@@ -175,7 +182,9 @@ class _Scope:
     measures: list[_Measure]
     unverifiable: list[tuple[str, str]] = field(default_factory=list)   # (alias, reason)
     made_inner: dict[str, str] = field(default_factory=dict)            # alias -> the WHERE condition
+    made_left: dict[str, tuple[str, str]] = field(default_factory=dict)  # FULL join alias -> (condition, kept side)
     notes: list[str] = field(default_factory=list)
+    sides: dict[int, tuple[set[str], set[str]]] | None = None            # id(join) -> (prior side, joined side)
 
 
 def _schema(infos: dict[str, Any], dialect: str) -> Any:
@@ -237,7 +246,13 @@ def _null_rejecting(cond: exp.Expression) -> bool:
     if any(cond.find_all(*_NULL_TOLERANT)):
         return False
     for is_ in cond.find_all(exp.Is):
-        if isinstance(is_.expression, exp.Null) and not isinstance(is_.parent, exp.Not):
+        if not isinstance(is_.expression, exp.Null):
+            continue
+        nots, node = 0, is_.parent
+        while node is not None and node is not cond.parent:   # NOT (x IS NOT NULL) is x IS NULL
+            nots += isinstance(node, exp.Not)
+            node = node.parent
+        if nots % 2 == 0:
             return False
     return True
 
@@ -267,6 +282,9 @@ def _analyze_select(select: exp.Select, root: exp.Expression, dialect: str) -> _
         sources[src.alias] = src
     scope = _Scope(_scope_name(select, root), select, sources, [], [], [])
     prior: list[str] = [items[0].alias_or_name]
+    where = select.args.get("where")
+    where_conds = [c for c in _conjuncts(where.this if where is not None else None) if not c.find(exp.Select)]
+    consumed: set[int] = set()     # WHERE conditions that are the join condition of a comma or CROSS join
     for j in joins:
         joined = j.this.alias_or_name
         kind = (j.args.get("kind") or "").upper()
@@ -276,7 +294,13 @@ def _analyze_select(select: exp.Select, root: exp.Expression, dialect: str) -> _
             continue
         pairs: dict[str, tuple[list[exp.Expression], list[exp.Expression]]] = {}
         cross: list[exp.Expression] = []
-        for cond in _conjuncts(j.args.get("on")):
+        conds = _conjuncts(j.args.get("on"))
+        if j.args.get("on") is None and not j.args.get("using") and not side:
+            # FROM a, b WHERE b.x = a.x (or CROSS JOIN ... WHERE): the WHERE equality is the join condition
+            conds = [c for c in where_conds if joined in _aliases(c) and len(_aliases(c)) > 1
+                     and _aliases(c) <= set(prior) | {joined}]
+            consumed.update(id(c) for c in conds)
+        for cond in conds:
             if cond.find(exp.Select):
                 scope.notes.append(f"A join condition with a subquery ({_plain(cond, dialect)[:80]}) is not measured.")
                 continue
@@ -302,7 +326,7 @@ def _analyze_select(select: exp.Select, root: exp.Expression, dialect: str) -> _
         if j.args.get("using"):
             scope.unverifiable.append((joined, "USING could not be resolved to columns (no table metadata)"))
         elif not pairs:
-            reason = "a cross join" if kind == "CROSS" or j.args.get("on") is None else "no equality between columns"
+            reason = "a cross join" if not conds else "no equality between columns"
             scope.unverifiable.append((joined, reason))
         elif len(pairs) > 1:
             scope.unverifiable.append((joined, f"it joins {len(pairs)} earlier tables at once ({', '.join(pairs)})"))
@@ -315,29 +339,37 @@ def _analyze_select(select: exp.Select, root: exp.Expression, dialect: str) -> _
             scope.joins.append(_Join(other, joined, pcols, jcols, side, f"{other} -> {joined} ON {on_text}", mine))
         prior.append(joined)
     known = set(sources)
-    where = select.args.get("where")
-    for cond in _conjuncts(where.this if where is not None else None):
-        if cond.find(exp.Select):
-            continue
+    for cond in where_conds:
         used = _aliases(cond)
         if len(used) == 1 and used <= known and "" not in used:
             sources[next(iter(used))].filters.append(cond)
-        elif len(used) == 2 and used <= known:
+        elif len(used) == 2 and used <= known and id(cond) not in consumed:
             for jn in scope.joins:
                 if {jn.prior, jn.joined} == used:
                     jn.cross.append(cond)
         for jn in scope.joins:
+            before = set(prior[:prior.index(jn.joined)])
             if jn.side == "LEFT":
                 optional = {jn.joined}
             elif jn.side == "RIGHT":
-                optional = set(prior[:prior.index(jn.joined)])
+                optional = before
             elif jn.side == "FULL":
-                optional = {jn.prior, jn.joined}
+                optional = before | {jn.joined}
             else:
                 continue
-            if optional & used and _null_rejecting(cond):
-                jn.made_inner = True
-                scope.made_inner.setdefault(jn.joined, _plain(cond, dialect))
+            if not (optional & used and _null_rejecting(cond)):
+                continue
+            if jn.side == "FULL":
+                # a condition on one side drops only the NULL rows of that side: the join works as a LEFT JOIN
+                # from that side; on both sides it works as an inner join
+                jn.rejected |= ({"prior"} if before & used else set()) | ({"joined"} if jn.joined in used else set())
+                if jn.rejected != {"prior", "joined"}:
+                    kept = jn.prior if jn.rejected == {"prior"} else jn.joined
+                    scope.made_left.setdefault(jn.joined, (_plain(cond, dialect), kept))
+                    continue
+                scope.made_left.pop(jn.joined, None)
+            jn.made_inner = True
+            scope.made_inner.setdefault(jn.joined, _plain(cond, dialect))
     group = _arg(select, "group")
     scope.group = list(group.expressions) if group is not None else []
     for projection in select.expressions:
@@ -360,26 +392,37 @@ def analyze(tree: exp.Expression, dialect: str) -> list[_Scope]:
     return scopes
 
 
-def _component(scope: _Scope, start: str, without: _Join) -> set[str]:
+def _adjacent(scope: _Scope) -> dict[str, list[tuple[str, _Join]]]:
+    adj: dict[str, list[tuple[str, _Join]]] = {}
+    for jn in scope.joins:
+        adj.setdefault(jn.prior, []).append((jn.joined, jn))
+        adj.setdefault(jn.joined, []).append((jn.prior, jn))
+    return adj
+
+
+def _component(adj: dict[str, list[tuple[str, _Join]]], start: str, without: _Join) -> set[str]:
     seen = {start}
     todo = [start]
     while todo:
-        here = todo.pop()
-        for jn in scope.joins:
-            if jn is without:
-                continue
-            for a, b in ((jn.prior, jn.joined), (jn.joined, jn.prior)):
-                if a == here and b not in seen:
-                    seen.add(b)
-                    todo.append(b)
+        for other, jn in adj.get(todo.pop(), ()):
+            if jn is not without and other not in seen:
+                seen.add(other)
+                todo.append(other)
     return seen
+
+
+def _sides(scope: _Scope, jn: _Join) -> tuple[set[str], set[str]]:
+    """The aliases on the prior side and on the joined side of a join once it is taken out (once per scope)."""
+    if scope.sides is None:
+        adj = _adjacent(scope)
+        scope.sides = {id(j): (_component(adj, j.prior, j), _component(adj, j.joined, j)) for j in scope.joins}
+    return scope.sides[id(jn)]
 
 
 def _near_side(scope: _Scope, jn: _Join, aliases: frozenset[str]) -> str | None:
     """'prior' when the aliases sit on the prior side of the join, 'joined' for the other side, None when the
     measure spans both (the join is inside the measure's own grain)."""
-    left = _component(scope, jn.prior, jn)
-    right = _component(scope, jn.joined, jn)
+    left, right = _sides(scope, jn)
     if aliases <= left and not aliases & right:
         return "prior"
     if aliases <= right and not aliases & left:
@@ -397,8 +440,67 @@ def _where(parts: list[str]) -> str:
     return (" WHERE " + " AND ".join(f"({p})" for p in parts)) if parts else ""
 
 
-def join_sql(scope: _Scope, jn: _Join, near_is_prior: bool, root_ctes: list[str], root_with: Any, dialect: str,
-             unmatched: bool) -> str:
+def needed_ctes(root_with: Any, nodes: list[exp.Expression], dialect: str) -> list[str]:
+    """The root CTEs a measuring statement reads (and the CTEs those read), in their original order."""
+    if root_with is None:
+        return []
+    defs = {c.alias_or_name.lower(): c for c in root_with.expressions}
+    keep: set[str] = set()
+    todo = [t.name.lower() for node in nodes for t in node.find_all(exp.Table)]
+    while todo:
+        name = todo.pop()
+        if name in keep or name not in defs:
+            continue
+        keep.add(name)
+        todo.extend(t.name.lower() for t in defs[name].find_all(exp.Table))
+    return [c.sql(dialect=dialect) for c in root_with.expressions if c.alias_or_name.lower() in keep]
+
+
+def _preserved(jn: _Join, near_is_prior: bool) -> bool:
+    """Does the join keep the near table's rows that have no partner?"""
+    if jn.made_inner:
+        return False
+    if jn.side == "FULL":   # a WHERE filter on the far side drops the near rows that have no partner
+        return ("joined" if near_is_prior else "prior") not in jn.rejected
+    return (jn.side == "LEFT" and near_is_prior) or (jn.side == "RIGHT" and not near_is_prior)
+
+
+@dataclass
+class _GroupPath:
+    groups: list[exp.Expression]                 # GROUP BY expressions on the far side of the join
+    steps: list[tuple[str, str, _Join]]          # (alias to join, alias it hangs from, join) from the far table on
+    checkable: bool
+
+
+def _group_path(scope: _Scope, jn: _Join, near_is_prior: bool) -> _GroupPath:
+    """GROUP BY expressions of the far side of a join, with the joins from the far table to the tables they use:
+    a near row that meets one far row per group is not repeated inside a group."""
+    far = jn.joined if near_is_prior else jn.prior
+    far_side = _sides(scope, jn)[1 if near_is_prior else 0]
+    groups = [g for g in scope.group if _aliases(g) and "" not in _aliases(g) and _aliases(g) <= far_side]
+    wanted = set().union(*(_aliases(g) for g in groups)) - {far} if groups else set()
+    adj = _adjacent(scope)
+    parent: dict[str, tuple[str, _Join]] = {}
+    order, todo, seen = [], [far], {far}
+    while todo and wanted - seen:
+        here = todo.pop(0)
+        for other, edge in adj.get(here, ()):
+            if edge is not jn and other not in seen:
+                seen.add(other)
+                parent[other] = (here, edge)
+                order.append(other)
+                todo.append(other)
+    need: set[str] = set()
+    for alias in wanted:
+        while alias in parent and alias not in need:
+            need.add(alias)
+            alias = parent[alias][0]
+    steps = [(a, parent[a][0], parent[a][1]) for a in order if a in need]
+    checkable = wanted <= need and all(scope.sources[a].checkable for a in need)
+    return _GroupPath(groups, steps, checkable)
+
+
+def join_sql(scope: _Scope, jn: _Join, near_is_prior: bool, root_with: Any, dialect: str, unmatched: bool) -> str:
     """One statement that measures a join from the near table's side (see the module docstring)."""
     def q(node: exp.Expression) -> str:
         return node.sql(dialect=dialect)
@@ -414,17 +516,25 @@ def join_sql(scope: _Scope, jn: _Join, near_is_prior: bool, root_ctes: list[str]
     on = [f"{q(a)} = {q(b)}" for a, b in zip(near_cols, far_cols, strict=True)] + [q(c) for c in jn.cross]
     near_filters = [q(c) for c in near_src.filters]
     far_filters = [q(c) for c in far_src.filters]
-    far_groups = [q(g) for g in scope.group if _aliases(g) == {far}]
+    path = _group_path(scope, jn, near_is_prior)
+    far_groups = [q(g) for g in path.groups]
+    beyond = ""
+    for alias, hangs_from, edge in path.steps:   # the tables between the far table and a GROUP BY column
+        conds = [f"{q(a)} = {q(b)}" for a, b in zip(edge.prior_cols, edge.joined_cols, strict=True)]
+        conds += [q(c) for c in edge.cross] + [q(c) for c in scope.sources[alias].filters]
+        kind = "LEFT JOIN" if _preserved(edge, hangs_from == edge.prior) else "JOIN"
+        beyond += f" {kind} {q(scope.sources[alias].node)} ON {' AND '.join(f'({c})' for c in conds)}"
     not_null = [f"{i} IS NOT NULL" for i in ids]
     named = ", ".join(f"{i} AS gv_i{n}" for n, i in enumerate(ids))
     same = " AND ".join(f"gv_match.gv_i{n} = gv_near.gv_i{n}" for n in range(len(ids)))
     near_from, far_from = q(near_src.node), q(far_src.node)
+    reads = [near_src.node, far_src.node, *path.groups, *(scope.sources[a].node for a, _, _ in path.steps)]
     ctes = [
-        *root_ctes,
+        *needed_ctes(root_with, reads, dialect),
         f"gv_near AS (SELECT {named}, COUNT(*) AS gv_c FROM {near_from}{_where(near_filters + not_null)} "
         f"GROUP BY {', '.join(ids)})",
         f"gv_match AS (SELECT {named}, COUNT(*) AS gv_m FROM {near_from} JOIN {far_from} ON "
-        f"{' AND '.join(f'({p})' for p in on + far_filters)}{_where(near_filters + not_null)} "
+        f"{' AND '.join(f'({p})' for p in on + far_filters)}{beyond}{_where(near_filters + not_null)} "
         f"GROUP BY {', '.join(ids + far_groups)})",
         f"gv_fan AS (SELECT {', '.join(f'gv_match.gv_i{n}' for n in range(len(ids)))}, MAX(gv_near.gv_c) AS gv_c, "
         f"MAX(gv_match.gv_m / gv_near.gv_c) AS gv_x, SUM(gv_match.gv_m - gv_near.gv_c) AS gv_extra FROM gv_match "
@@ -445,11 +555,27 @@ def join_sql(scope: _Scope, jn: _Join, near_is_prior: bool, root_ctes: list[str]
     return _with(ctes, root_with) + "\nSELECT " + ",\n  ".join(parts)
 
 
-def _preserved(jn: _Join, near_is_prior: bool) -> bool:
-    """Does the join keep the near table's rows that have no partner?"""
-    if jn.made_inner:
-        return False
-    return jn.side == "FULL" or (jn.side == "LEFT" and near_is_prior) or (jn.side == "RIGHT" and not near_is_prior)
+def not_in_sql(body: exp.Expression, column: str, root_with: Any, dialect: str) -> str:
+    """One statement that counts the NULLs a NOT IN subquery returns."""
+    ctes = needed_ctes(root_with, [body], dialect)
+    col = exp.to_identifier(column, quoted=True).sql(dialect=dialect)
+    return (_with(ctes, root_with) + "\n" if ctes else "") + \
+        f"SELECT COUNT(*) AS gv_nulls FROM ({body.sql(dialect=dialect)}) AS gv_sub WHERE gv_sub.{col} IS NULL"
+
+
+def answer_sql(inner: str, grain: list[str], total: str | None, quote: Any) -> str:
+    """One statement over the answer: its rows, the rows per grain value, NULL grain values and the total."""
+    if not grain:
+        return f"SELECT COUNT(*) AS gv_rows, SUM(gv_a.{quote(total)}) AS gv_total FROM ({inner}) AS gv_a"
+    refs = [f"gv_a.{quote(c)}" for c in grain]
+    inner_sel = ", ".join(f"{r} AS gv_g{n}" for n, r in enumerate(refs)) + ", COUNT(*) AS gv_n" + \
+        (f", SUM(gv_a.{quote(total)}) AS gv_s" if total else "")
+    nulls = " OR ".join(f"gv_g{n} IS NULL" for n in range(len(refs)))
+    return ("SELECT COUNT(*) AS gv_groups, SUM(gv_n) AS gv_rows, "
+            "SUM(CASE WHEN gv_n > 1 THEN 1 ELSE 0 END) AS gv_dup_groups, MAX(gv_n) AS gv_max_rows, "
+            f"SUM(CASE WHEN {nulls} THEN gv_n ELSE 0 END) AS gv_null_rows"
+            + (", SUM(gv_s) AS gv_total" if total else "")
+            + f" FROM (SELECT {inner_sel} FROM ({inner}) AS gv_a GROUP BY {', '.join(refs)}) AS gv_grain")
 
 
 # -- the tool ---------------------------------------------------------------------------------------------------
@@ -482,8 +608,9 @@ def _validate(grain: Any, total_column: Any, expect_total: Any, against: Any, to
 class _Run:
     """Collects checks, findings, evidence and money for one verify_answer call."""
 
-    def __init__(self, settings: Settings, conn: Any, engine: Engine) -> None:
-        self.settings, self.conn, self.engine = settings, conn, engine
+    def __init__(self, settings: Settings, conn: Any, engine: Engine, sql: str) -> None:
+        self.settings, self.conn, self.engine, self.sql = settings, conn, engine, sql
+        self.dialect = dialect_for(engine.name)
         self.checks: list[dict[str, Any]] = []
         self.findings: list[dict[str, Any]] = []
         self.evidence: list[str] = []
@@ -492,8 +619,16 @@ class _Run:
         self.cost = 0.0
         self.priced = True
         self.queries = 0
+        self.started = 0     # join and NULL statements started: one max_checks budget for both
 
-    def query(self, sql: str, what: str) -> dict[str, Any] | None:
+    def scrub(self, sql: str, message: Any) -> str:
+        """An engine error with data values removed (guard.scrub_error), judged against the statement that failed
+        and the query being verified. Cut after scrubbing, so a cut cannot split a quoted value."""
+        text = guard.scrub_error(self.settings, self.conn, sql, self.dialect, str(message or ""))
+        return guard.scrub_error(self.settings, self.conn, self.sql, self.dialect, text)[:400]
+
+    def gated(self, sql: str, what: str) -> dict[str, Any] | None:
+        """Run one measuring statement through the gate; None (and a not_checked entry) when it may not run."""
         from .features import Blocked, _gated_run
 
         try:
@@ -501,17 +636,24 @@ class _Run:
         except Blocked as blocked:
             info = blocked.result
             self.not_checked.append({"check": what, "status": info.get("status"),
-                                     "reason": info.get("error") or info.get("next_step"),
+                                     "reason": self.scrub(sql, info["error"]) if info.get("error")
+                                     else info.get("next_step"),
                                      **({"receipt_id": info["receipt_id"]} if info.get("receipt_id") else {})})
             return None
         except EngineError as exc:
-            self.not_checked.append({"check": what, "status": "error", "reason": str(exc)[:400]})
+            self.not_checked.append({"check": what, "status": "error", "reason": self.scrub(sql, exc)})
             return None
         self.queries += 1
         if res.get("cost_usd") is None:
             self.priced = False
         else:
             self.cost += float(res["cost_usd"])
+        return res
+
+    def query(self, sql: str, what: str) -> dict[str, Any] | None:
+        res = self.gated(sql, what)
+        if res is None:
+            return None
         rows = res.get("rows") or []
         return rows[0] if rows else {}
 
@@ -524,9 +666,26 @@ class _Run:
         self.evidence.append(f"{rule} {message}")
 
 
+def _adds_up(agg: exp.AggFunc) -> bool:
+    """An aggregate a repeated or dropped row changes (SUM, AVG, COUNT, not MIN or COUNT(DISTINCT ...))."""
+    return not (isinstance(agg, _IMMUNE) or isinstance(agg.this, exp.Distinct) or agg.args.get("distinct")
+                or agg.find_ancestor(exp.Window) is not None)
+
+
+def _feeds_outer_aggregate(scope: _Scope, tree: exp.Expression) -> bool:
+    """A CTE or derived table that joins without aggregating, read by a SUM, AVG or COUNT elsewhere."""
+    select = scope.select
+    if scope.measures or scope.group or select.args.get("distinct"):
+        return False
+    parent = select.parent
+    if not (isinstance(parent, exp.CTE) or (isinstance(parent, exp.Subquery)
+                                            and isinstance(parent.parent, (exp.From, exp.Join)))):
+        return False
+    return any(_adds_up(agg) for agg in tree.find_all(exp.AggFunc) if agg.find_ancestor(exp.Select) is not select)
+
+
 def _join_checks(run: _Run, scopes: list[_Scope], tree: exp.Expression, dialect: str, budget: int) -> None:
     root_with = _arg(tree, "with")
-    root_ctes = [c.sql(dialect=dialect) for c in root_with.expressions] if root_with is not None else []
     for scope in scopes:
         measured_here = any(m.kind in ("values", "rows") for m in scope.measures)
         for alias, reason in scope.unverifiable if measured_here else []:
@@ -539,6 +698,18 @@ def _join_checks(run: _Run, scopes: list[_Scope], tree: exp.Expression, dialect:
                      "removed, so it works as an inner join.",
                      "Move the condition into the join's ON clause to keep the unmatched rows, or write "
                      "INNER JOIN if dropping them is intended.")
+        for alias, (cond, kept) in scope.made_left.items():
+            run.find("GA004", "warn", scope.name, f"In the {scope.name}, the FULL join to "
+                     f"{scope.sources[alias].label} is filtered in WHERE ({cond}) on one side: the rows without a "
+                     f"match on the other side are removed, so it works as a LEFT JOIN from "
+                     f"{scope.sources[kept].label}.",
+                     "Move the condition into the join's ON clause to keep the unmatched rows, or write LEFT JOIN "
+                     "if dropping them is intended.")
+        if _feeds_outer_aggregate(scope, tree):
+            run.not_checked.append({"check": f"joins in the {scope.name}", "status": "skipped",
+                                    "reason": "they can repeat or drop rows that a SUM, AVG or COUNT outside it adds "
+                                              "up; only an aggregate in the same SELECT as the join is measured. "
+                                              "Aggregate inside it, or verify it on its own with grain"})
         run.notes.extend(f"{scope.name}: {note}" for note in scope.notes)
     # which join, from which side, matters for which measure
     wanted: dict[tuple[int, int, bool], dict[str, Any]] = {}
@@ -573,7 +744,7 @@ def _join_checks(run: _Run, scopes: list[_Scope], tree: exp.Expression, dialect:
                     order.append(k)
                 wanted[k]["rows_for"].add(alias)
     results: dict[tuple[int, int, bool], dict[str, Any]] = {}
-    for n, k in enumerate(order):
+    for k in order:
         si, ji, near_is_prior = k
         scope, jn = scopes[si], scopes[si].joins[ji]
         near, far = (jn.prior, jn.joined) if near_is_prior else (jn.joined, jn.prior)
@@ -581,12 +752,19 @@ def _join_checks(run: _Run, scopes: list[_Scope], tree: exp.Expression, dialect:
         if not (scope.sources[near].checkable and scope.sources[far].checkable):
             run.not_checked.append({"check": what, "status": "skipped", "reason": "a source is not a table or subquery"})
             continue
-        if n >= budget:
+        path = _group_path(scope, jn, near_is_prior)
+        if not path.checkable:
+            run.not_checked.append({"check": what, "status": "skipped",
+                                    "reason": "it is grouped by a table beyond the far table that the check cannot "
+                                              "join in"})
+            continue
+        if run.started >= budget:   # skipped joins above use no slot
             run.not_checked.append({"check": what, "status": "skipped",
                                     "reason": f"max_checks ({budget}) reached; raise max_checks to measure it"})
             continue
+        run.started += 1
         want_unmatched = bool(wanted[k]["measures"]) and not _preserved(jn, near_is_prior)
-        sql = join_sql(scope, jn, near_is_prior, root_ctes, root_with, dialect, want_unmatched)
+        sql = join_sql(scope, jn, near_is_prior, root_with, dialect, want_unmatched)
         row = run.query(sql, what)
         if row is None:
             continue
@@ -614,7 +792,7 @@ def _join_checks(run: _Run, scopes: list[_Scope], tree: exp.Expression, dialect:
                      f"EXISTS when {fl} only filters the rows. COUNT(DISTINCT ...) only fixes counts, not sums.",
                      **measured, join=jn.text)
         elif wanted[k]["measures"]:
-            per_group = " per group" if any(_aliases(g) == {far} for g in scope.group) else ""
+            per_group = " per group" if path.groups else ""
             run.evidence.append(f"Join {jn.text} in the {scope.name}: each of the {near_rows:,} {nl} rows meets at "
                                 f"most one {fl} row{per_group}, so {names} {verb} each row once.")
         unmatched = measured.get("unmatched_rows", 0)
@@ -665,16 +843,15 @@ def _join_checks(run: _Run, scopes: list[_Scope], tree: exp.Expression, dialect:
 
 def _not_in_checks(run: _Run, tree: exp.Expression, dialect: str, budget: int) -> None:
     root_with = _arg(tree, "with")
-    root_ctes = [c.sql(dialect=dialect) for c in root_with.expressions] if root_with is not None else []
-    done = 0
     for node in tree.find_all(exp.Not):
-        if not isinstance(node.this, exp.In) or node.this.args.get("query") is None:
+        inner = node.this.unnest()     # NOT (x IN (...)) as well as x NOT IN (...)
+        if not isinstance(inner, exp.In) or inner.args.get("query") is None:
             continue
-        sub = node.this.args["query"]
+        sub = inner.args["query"]
         body = sub.this if isinstance(sub, exp.Subquery) else sub
         names = getattr(body, "named_selects", [])
         tables = sorted({_plain(t.this, dialect) for t in body.find_all(exp.Table) if isinstance(t.this, exp.Identifier)})
-        text = (f"{_plain(node.this.this, dialect)[:80]} NOT IN (SELECT {names[0] if names else '...'} FROM "
+        text = (f"{_plain(inner.this, dialect)[:80]} NOT IN (SELECT {names[0] if names else '...'} FROM "
                 f"{', '.join(tables)[:80] or '...'})")
         defined = {t.alias_or_name for t in body.find_all(exp.Table)} | \
                   {s.alias_or_name for s in body.find_all(exp.Subquery)} | \
@@ -683,14 +860,12 @@ def _not_in_checks(run: _Run, tree: exp.Expression, dialect: str, budget: int) -
             run.not_checked.append({"check": f"NULL check for {text}", "status": "skipped",
                                     "reason": "a correlated subquery or one with several columns"})
             continue
-        if done >= budget:
+        if run.started >= budget:
             run.not_checked.append({"check": f"NULL check for {text}", "status": "skipped",
-                                    "reason": f"max_checks ({budget}) reached"})
+                                    "reason": f"max_checks ({budget}) reached; raise max_checks to measure it"})
             continue
-        done += 1
-        col = exp.to_identifier(names[0], quoted=True).sql(dialect=dialect)
-        sql = (_with(root_ctes, root_with) + "\n" if root_ctes else "") + \
-            f"SELECT COUNT(*) AS gv_nulls FROM ({body.sql(dialect=dialect)}) AS gv_sub WHERE gv_sub.{col} IS NULL"
+        run.started += 1
+        sql = not_in_sql(body, names[0], root_with, dialect)
         row = run.query(sql, f"NULL check for {text}")
         if row is None:
             continue
@@ -710,57 +885,104 @@ def _output_names(engine: Engine, sql: str) -> list[str]:
     return [str(c) for c in engine.query_columns(sql)]
 
 
-def _protected(run: _Run, stmt: Any, dialect: str, column: str) -> str | None:
+def _protected(run: _Run, stmt: Any, dialect: str, column: str, names: list[str]) -> str | None:
+    """The policy action on an output column, matched by position against the guard's lineage. When the lineage
+    cannot be lined up with the engine's columns, any protected output column counts (fail closed)."""
     infos, _ = _table_infos(run.engine, stmt)
     _, found = guard.check_query(run.settings, run.conn, stmt, dialect, infos, [])
-    for item in found.get("sensitive_columns") or []:
-        if str(item.get("column", "")).lower() == column.lower() and item.get("action") in _PROTECTED:
-            return str(item.get("action"))
-    return None
+    hits = [i for i in found.get("sensitive_columns") or [] if i.get("action") in _PROTECTED]
+    if not hits:
+        return None
+    outputs = (guard._LINEAGE.get((run.conn.name, str(stmt.sql_hash))) or {}).get("outputs") or []
+    lowered = [n.lower() for n in names]
+    if len(outputs) == len(names) and column.lower() in lowered:
+        pos = lowered.index(column.lower())
+        return next((str(i["action"]) for i in hits if i.get("position") == pos), None)
+    return str(hits[0]["action"])
 
 
-def _answer_checks(run: _Run, stmt: Any, dialect: str, grain: list[str] | None, total_column: str | None,
-                   expect_total: Any, against: str | None, tolerance: float) -> dict[str, Any]:
-    out: dict[str, Any] = {}
+@dataclass
+class _Args:
+    """grain, total_column and against, checked before any measuring statement runs."""
+    grain: list[str]
+    total: str | None
+    against: Any = None     # the classified against statement
+
+
+def _unique_names(stmt: Any, names: list[str], what: str) -> None:
+    """Refuse an answer whose output names repeat: in the SQL (`1 AS x, salary AS x`, which the engine may rename
+    to x_1) or in the engine's result. Lineage keys outputs by name, so a repeat could hide a protected column."""
+    for listed in ([n for n in getattr(stmt.select, "named_selects", []) if n and n != "*"], names):
+        _unique(listed, what)
+
+
+def _unique(names: list[str], what: str) -> None:
+    seen: set[str] = set()
+    for name in names:
+        if name.lower() in seen:
+            raise ValueError(f"{what} returns the column name {name} more than once; give each output column its "
+                             "own alias so Gulliver can tell which one it adds up.")
+        seen.add(name.lower())
+
+
+def _answer_args(run: _Run, stmt: Any, dialect: str, grain: list[str] | None, total_column: str | None,
+                 against: str | None) -> _Args | None:
+    """Check grain, total_column and against (names, policy, shape) without running a measuring statement.
+    Raises ValueError or PermissionError; None when the output columns cannot be read."""
     inner = stmt.select.sql(dialect=dialect)
     try:
         names = _output_names(run.engine, inner)
     except EngineError as exc:
-        run.not_checked.append({"check": "grain and total", "status": "error", "reason": str(exc)[:400]})
-        return out
+        run.not_checked.append({"check": "grain and total", "status": "error", "reason": run.scrub(inner, exc)})
+        return None
     by_lower = {n.lower(): n for n in names}
     wanted = [*(grain or []), *([total_column] if total_column else [])]
     missing = [c for c in wanted if c.strip().lower() not in by_lower]
     if missing:
         raise ValueError(f"Not an output column of the query: {', '.join(missing)}. It returns: "
                          f"{', '.join(names[:40])}.")
-    q = run.engine.quote
     total = by_lower[total_column.strip().lower()] if total_column else None
     if total is not None:
-        action = _protected(run, stmt, dialect, total)
+        _unique_names(stmt, names, "The query")
+        action = _protected(run, stmt, dialect, total, names)
         if action:
             raise PermissionError(f"The connection policy applies '{action}' to {total}, so Gulliver does not "
                                   "return its total.")
-    if grain:
-        cols = [by_lower[g.strip().lower()] for g in grain]
-        refs = [f"gv_a.{q(c)}" for c in cols]
-        inner_sel = ", ".join(f"{r} AS gv_g{n}" for n, r in enumerate(refs)) + ", COUNT(*) AS gv_n" + \
-            (f", SUM(gv_a.{q(total)}) AS gv_s" if total else "")
-        nulls = " OR ".join(f"gv_g{n} IS NULL" for n in range(len(refs)))
-        sql = ("SELECT COUNT(*) AS gv_groups, SUM(gv_n) AS gv_rows, "
-               "SUM(CASE WHEN gv_n > 1 THEN 1 ELSE 0 END) AS gv_dup_groups, MAX(gv_n) AS gv_max_rows, "
-               f"SUM(CASE WHEN {nulls} THEN gv_n ELSE 0 END) AS gv_null_rows"
-               + (", SUM(gv_s) AS gv_total" if total else "")
-               + f" FROM (SELECT {inner_sel} FROM ({inner}) AS gv_a GROUP BY {', '.join(refs)}) AS gv_grain")
-    else:
-        sql = f"SELECT COUNT(*) AS gv_rows, SUM(gv_a.{q(total)}) AS gv_total FROM ({inner}) AS gv_a"  # type: ignore[arg-type]
+    args = _Args([by_lower[g.strip().lower()] for g in grain or []], total)
+    if against is not None:
+        other = classify(against, dialect, policy_for(run.conn))
+        if other.kind != "read" or other.select is None:
+            raise ValueError("against must be one SELECT that returns one number: "
+                             + (other.reason or "it is not a read-only SELECT."))
+        other_sql = other.select.sql(dialect=dialect)
+        try:
+            other_names = _output_names(run.engine, other_sql)
+        except EngineError as exc:
+            raise ValueError(f"The against query does not run: {run.scrub(other_sql, exc)}") from None
+        if len(other_names) != 1:
+            raise ValueError(f"against must return one column; it returns {len(other_names)} "
+                             f"({', '.join(other_names[:10])}).")
+        _unique_names(other, other_names, "The against query")
+        action = _protected(run, other, dialect, other_names[0], other_names)
+        if action:
+            raise PermissionError(f"The connection policy applies '{action}' to {other_names[0]}, so Gulliver does "
+                                  "not return it.")
+        args.against = other
+    return args
+
+
+def _answer_checks(run: _Run, stmt: Any, dialect: str, args: _Args, expect_total: Any,
+                   tolerance: float) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    total = args.total
+    sql = answer_sql(stmt.select.sql(dialect=dialect), args.grain, total, run.engine.quote)
     row = run.query(sql, "grain and total of the answer")
     if row is None:
         return out
     rows = _int(row.get("gv_rows"))
     out["answer_rows"] = rows
-    if grain:
-        cols = [by_lower[g.strip().lower()] for g in grain]
+    if args.grain:
+        cols = args.grain
         dup, top, null_rows = _int(row.get("gv_dup_groups")), _int(row.get("gv_max_rows")), _int(row.get("gv_null_rows"))
         groups = _int(row.get("gv_groups"))
         measured = {"rows": rows, "distinct_grain_values": groups, "repeated_grain_values": dup,
@@ -782,14 +1004,19 @@ def _answer_checks(run: _Run, stmt: Any, dialect: str, grain: list[str] | None, 
                      "Say what the NULL group means in the answer, or filter or COALESCE it.", **measured)
     if total is not None:
         got = _num(row.get("gv_total"))
+        if got is None and rows == 0:   # SUM over no rows is NULL in SQL; an empty answer adds up to 0
+            got = 0.0
+            run.evidence.append(f"The answer has no rows, so the total of {total} counts as 0.")
         expected: float | None
         source: str
-        if against is not None:
-            expected, source = _against(run, against, dialect)
-            if expected is None and source == "":
+        if args.against is not None:
+            expected, source = _against(run, args.against, dialect)
+            if source == "":
                 return out
         else:
             expected, source = float(expect_total), "the expected total"
+        if expected is None and rows == 0:   # the against query also added up no rows
+            expected = 0.0
         out["total"] = {"column": total, "answer": got, "expected": expected, "tolerance": tolerance}
         limit = max(tolerance, FLOAT_EPS) * max(abs(got or 0.0), abs(expected or 0.0))
         same = got is not None and expected is not None and abs(got - expected) <= limit
@@ -803,50 +1030,45 @@ def _answer_checks(run: _Run, stmt: Any, dialect: str, grain: list[str] | None, 
             run.evidence.append(f"Total of {total}: {_fmt(got)} matches {source} ({_fmt(expected)}).")
         else:
             share = f", {abs(diff) / abs(expected) * 100:.2f}%" if diff is not None and expected else ""
+            why = (" The answer shows NULL, not 0: SUM over no rows (or only NULLs) is NULL; COALESCE(SUM(...), 0) "
+                   "returns 0." if got is None and expected == 0 else "")
             run.find("GA007", "fail", "answer", f"Total of {total} is {_fmt(got)} but {source} is {_fmt(expected)} "
-                     f"(difference {_fmt(diff)}{share}).",
+                     f"(difference {_fmt(diff)}{share}).{why}",
                      "Find where the two formulations differ: a join that repeats or drops rows (GA001, GA003), a "
                      "filter on one side only, or NULLs.", **measured)
     return out
 
 
-def _against(run: _Run, against: str, dialect: str) -> tuple[float | None, str]:
-    stmt = classify(against, dialect, policy_for(run.conn))
-    if stmt.kind != "read" or stmt.select is None:
-        raise ValueError("against must be one SELECT that returns one number: "
-                         + (stmt.reason or "it is not a read-only SELECT."))
-    names = _output_names(run.engine, stmt.select.sql(dialect=dialect))
-    if len(names) != 1:
-        raise ValueError(f"against must return one column; it returns {len(names)} ({', '.join(names[:10])}).")
-    action = _protected(run, stmt, dialect, names[0])
-    if action:
-        raise PermissionError(f"The connection policy applies '{action}' to {names[0]}, so Gulliver does not "
-                              "return it.")
+def _against(run: _Run, stmt: Any, dialect: str) -> tuple[float | None, str]:
+    """The number the against query returns; ("" as the source, and a not_checked entry) when it cannot be used."""
     sql = stmt.select.sql(dialect=dialect)
-    from .features import Blocked, _gated_run
-
-    try:
-        res = _gated_run(run.settings, run.conn.name, run.engine, sql, PURPOSE, preview_rows=2)
-    except Blocked as blocked:
-        info = blocked.result
-        run.not_checked.append({"check": "against query", "status": info.get("status"),
-                                "reason": info.get("error") or info.get("next_step"),
-                                **({"receipt_id": info["receipt_id"]} if info.get("receipt_id") else {})})
+    res = run.gated(sql, "against query")
+    if res is None:
         return None, ""
-    run.queries += 1
-    if res.get("cost_usd") is None:
-        run.priced = False
-    else:
-        run.cost += float(res["cost_usd"])
     rows = res.get("rows") or []
+    problem = None
     if len(rows) != 1:
-        raise ValueError(f"against must return exactly one row; it returned {len(rows)}"
-                         + (" or more" if res.get("truncated") else "") + ".")
-    value = next(iter(rows[0].values()))
-    number = _num(value)
-    if value is not None and number is None:
-        raise ValueError("against must return a number.")
-    return number, "the against query"
+        problem = (f"against must return exactly one row; it returned {len(rows)}"
+                   + (" or more" if res.get("truncated") else "") + ".")
+    else:
+        value = next(iter(rows[0].values()), None)
+        number = _num(value)
+        if value is not None and number is None:
+            problem = "against must return a number."
+        else:
+            return number, "the against query"
+    run.not_checked.append({"check": "against query", "status": "error", "reason": problem})
+    return None, ""
+
+
+def _too_big(select: exp.Expression) -> str | None:
+    joins = sum(1 for _ in select.find_all(exp.Join))
+    selects = sum(1 for _ in select.find_all(exp.Select))
+    if joins > MAX_JOINS:
+        return f"The query has {joins} joins; verify-answer analyses at most {MAX_JOINS}."
+    if selects > MAX_SELECTS:
+        return f"The query has {selects} SELECTs; verify-answer analyses at most {MAX_SELECTS}."
+    return None
 
 
 def verify_answer(settings: Settings, sql: str, connection: str | None = None, grain: list[str] | None = None,
@@ -872,10 +1094,15 @@ def verify_answer(settings: Settings, sql: str, connection: str | None = None, g
     if stmt.kind != "read" or stmt.select is None:
         return _error("verify-answer checks one read-only SELECT; this statement writes.",
                       "Pass the SELECT part of the statement.")
+    big = _too_big(stmt.select)
+    if big:
+        return _error(big, "Verify the parts separately: each CTE or subquery that aggregates, as its own SELECT.")
     result.update(connection=conn_cfg.name, engine=conn_cfg.engine, sql_hash=sql_fingerprint(sql))
     try:
         with _engine(settings, connection) as (conn, engine):
-            run = _Run(settings, conn, engine)
+            run = _Run(settings, conn, engine, sql)
+            # arguments first: a typo in grain must not cost the join and NULL statements
+            args = _answer_args(run, stmt, dialect, grain, total_column, against) if (grain or total_column) else None
             infos, _ = _table_infos(engine, stmt)
             tree, why = qualified(stmt.select, dialect, infos)
             scopes: list[_Scope] = []
@@ -890,16 +1117,23 @@ def verify_answer(settings: Settings, sql: str, connection: str | None = None, g
                                             "reason": f"the query could not be analysed ({type(exc).__name__})"})
                 _join_checks(run, scopes, tree, dialect, max_checks)
                 _not_in_checks(run, tree, dialect, max_checks)
-            answer = _answer_checks(run, stmt, dialect, grain, total_column, expect_total, against,
-                                    float(tolerance)) if (grain or total_column) else {}
+            answer = _answer_checks(run, stmt, dialect, args, expect_total, float(tolerance)) if args else {}
     except (ValueError, PermissionError) as exc:
         status = "block" if isinstance(exc, PermissionError) else "error"
         return {**result, "status": status, "error": str(exc),
                 "next_step": "Leave that column out of total_column, or ask the human." if status == "block"
                 else "Fix the argument and call again."}
-    except (EngineError, ConfigError) as exc:
+    except EngineError as exc:
+        return _error(_scrubbed(settings, connection, sql, exc))
+    except ConfigError as exc:
         return _error(str(exc))
     return _finish(settings, result, run, scopes, answer)
+
+
+def _cap(result: dict[str, Any], key: str, items: list[Any]) -> None:
+    result[key] = items[:MAX_LIST]
+    if len(items) > MAX_LIST:
+        result.setdefault("truncated", {})[key] = len(items) - MAX_LIST
 
 
 def _finish(settings: Settings, result: dict[str, Any], run: _Run, scopes: list[_Scope],
@@ -909,8 +1143,10 @@ def _finish(settings: Settings, result: dict[str, Any], run: _Run, scopes: list[
     joins = sum(len(s.joins) + len(s.unverifiable) for s in scopes)
     nothing = not run.checks and not run.findings and not run.not_checked
     if nothing:
-        run.evidence.append("No SUM, AVG or COUNT reads across a join here, so a join cannot count a row twice. "
-                            "Pass grain or total_column to check more.")
+        run.evidence.append(("No SUM, AVG or COUNT reads across a join here, so a join cannot count a row twice. "
+                             if not joins else
+                             f"The query has {joins} join(s), but no SUM, AVG or COUNT in the same SELECT adds up "
+                             "rows across them. ") + "Pass grain or total_column to check more.")
     fails = [f for f in run.findings if f["severity"] == "fail"]
     if fails:
         verdict = f"Do not trust this answer yet: {fails[0]['message']}"
@@ -928,12 +1164,23 @@ def _finish(settings: Settings, result: dict[str, Any], run: _Run, scopes: list[
     else:
         verdict = "Every measured check passed."
         step = "Present the answer together with the evidence lines; run it with gulliver_run if you have not."
-    result.update(status=status, verdict=verdict, evidence=run.evidence, findings=run.findings, checks=run.checks,
-                  not_checked=run.not_checked, notes=run.notes, joins_found=joins, queries_run=run.queries,
-                  cost_usd=round(run.cost, 6) if run.priced else None, next_step=step, **answer)
+    checks = []
+    for c in run.checks:
+        c = {**c, "passed": c.get("result") in _PASSED}
+        if len(c.get("sql", "")) > MAX_SQL_TEXT:
+            c["sql"], c["sql_truncated"] = c["sql"][:MAX_SQL_TEXT], True
+        checks.append(c)
+    result.update(status=status, verdict=verdict)
+    for key, items in (("evidence", run.evidence), ("findings", run.findings), ("checks", checks),
+                       ("not_checked", run.not_checked), ("notes", run.notes)):
+        _cap(result, key, items)
+    result.update(joins_found=joins, queries_run=run.queries, cost_usd=round(run.cost, 6) if run.priced else None,
+                  next_step=step, **answer)
     if result["cost_usd"] is not None:
         result["cost"] = _fmt_usd(result["cost_usd"])
-    _store(settings).save_receipt(result)
+    receipt = {**result, "sql": run.sql}     # the receipt shows the SQL it verified; the result does not repeat it
+    result["receipt_id"] = _store(settings).save_receipt(receipt)
+    result["created_at"] = receipt["created_at"]
     return result
 
 
@@ -948,6 +1195,8 @@ def render_text(result: dict[str, Any]) -> str:
         lines.append(f"  fix ({f['rule']}): {f['fix']}")
     for item in result.get("not_checked") or []:
         lines.append(f"not checked: {item['check']}: {item.get('reason') or item.get('status')}")
+    if result.get("truncated"):
+        lines.append("left out of this result: " + ", ".join(f"{n} {k}" for k, n in result["truncated"].items()))
     cost = result.get("cost") or "unpriced"
     lines.append(f"\n{result.get('queries_run', 0)} gated quer{'y' if result.get('queries_run') == 1 else 'ies'}, "
                  f"{cost}. receipt {result.get('receipt_id', '')}")

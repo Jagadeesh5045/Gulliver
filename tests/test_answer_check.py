@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 
 import duckdb
 import pytest
@@ -270,7 +271,7 @@ def test_analysis_finds_joins_and_measures():
     (scope,) = analyze(tree, "duckdb")
     assert [(j.prior, j.joined) for j in scope.joins] == [("o", "i"), ("o", "c")]
     assert [(m.text, m.kind) for m in scope.measures] == [("SUM(o.amount)", "values")]
-    sql = answer_check.join_sql(scope, scope.joins[0], True, [], None, "duckdb", unmatched=True)
+    sql = answer_check.join_sql(scope, scope.joins[0], True, None, "duckdb", unmatched=True)
     assert "gv_fan" in sql and "NOT EXISTS" in sql
     assert set(RULES) == {f"GA00{i}" for i in range(1, 9)}
 
@@ -317,20 +318,238 @@ def test_mcp_tool_and_prompt(shop_db, tmp_path, state, monkeypatch):
 
 
 @pytest.mark.parametrize("dialect", ["duckdb", "postgres", "bigquery", "snowflake"])
-def test_measuring_sql_is_valid_in_every_dialect(dialect):
+def test_every_measuring_statement_parses_in_every_dialect(dialect):
     import sqlglot
 
-    sql = ("with recent as (select * from orders where day > date '2026-01-01') select c.region, sum(o.amount) as "
-           "revenue from recent o join order_items i on i.order_id = o.order_id and i.day >= o.day join customers c "
-           "on c.customer_id = o.customer_id where c.region <> 'EU' group by c.region")
+    sql = ("with recent as (select * from orders where day > date '2026-01-01'), unused as (select 1 as z) "
+           "select r.name as region, sum(o.amount) as revenue from recent o join order_items i on i.order_id = o.order_id "
+           "and i.day >= o.day join customers c on c.customer_id = o.customer_id join regions r on r.code = c.region "
+           "where c.region <> 'EU' and o.customer_id not in (select x.customer_id from recent x where x.amount > 1) "
+           "group by r.name")
     source = sqlglot.transpile(sql, read="duckdb", write=dialect)[0]
     tree, why = qualified(sqlglot.parse_one(source, read=dialect), dialect, {})
     assert tree is not None, why
     (scope,) = [s for s in analyze(tree, dialect) if s.name == "main query"]
     root = tree.args.get("with_") or tree.args.get("with")
-    ctes = [c.sql(dialect=dialect) for c in root.expressions]
-    assert len(scope.joins) == 2 and len(scope.joins[0].cross) == 1      # i.day >= o.day stays in the check
+    assert len(scope.joins) == 3 and len(scope.joins[0].cross) == 1      # i.day >= o.day stays in the check
+    generated = []
     for jn in scope.joins:
         for near_is_prior in (True, False):
-            generated = answer_check.join_sql(scope, jn, near_is_prior, ctes, root, dialect, unmatched=True)
-            assert sqlglot.parse_one(generated, read=dialect) is not None
+            generated.append(answer_check.join_sql(scope, jn, near_is_prior, root, dialect, unmatched=True))
+    # o -> c, grouped by r.name: regions is joined in through customers
+    assert any(re.search(r"JOIN\W+regions", g, re.IGNORECASE) for g in generated)
+    # a check holds only the CTEs it reads
+    assert all("unused" not in g.lower() for g in generated) and "recent" in generated[0].lower()
+    body = next(n for n in tree.find_all(sqlglot.exp.In)).args["query"].this
+    generated.append(answer_check.not_in_sql(body, "customer_id", root, dialect))
+
+    def quote(name):
+        return sqlglot.exp.to_identifier(name, quoted=True).sql(dialect=dialect)
+
+    inner = tree.sql(dialect=dialect)
+    generated.append(answer_check.answer_sql(inner, ["region"], "revenue", quote))
+    generated.append(answer_check.answer_sql(inner, ["region"], None, quote))
+    generated.append(answer_check.answer_sql(inner, [], "revenue", quote))
+    for statement in generated:
+        assert sqlglot.parse_one(statement, read=dialect) is not None, statement
+
+
+# -- review regressions: a small database with known shapes ----------------------------------------------------------
+@pytest.fixture(scope="module")
+def tiny_db(tmp_path_factory):
+    """a: ids 1-10 (flag = id % 2, x = id * 10); bb: two rows per a.id 1-5; cc: one row per bb row;
+    b: aid 1-5 (status 'x' on even aid, NULL on odd); nn: 2 and NULL; pp: id and a text pin."""
+    path = tmp_path_factory.mktemp("tiny") / "tiny.duckdb"
+    con = duckdb.connect(str(path))
+    con.execute("create table a as select i as id, i % 2 as flag, i * 10 as x from range(1, 11) t(i)")
+    con.execute("create table bb as select row_number() over () as id, i as aid from range(1, 6) t(i), range(2) r(k)")
+    con.execute("create table cc as select id as bid, 'cat' || id as cat, 'k' as kind from bb")
+    con.execute("create table b as select i as aid, case when i % 2 = 0 then 'x' end as status from range(1, 6) t(i)")
+    con.execute("create table nn as select * from (values (2), (null)) v(v)")
+    con.execute("create table pp as select i as id, 'abc_' || i as pin, 1000 + i as salary from range(10) t(i)")
+    con.close()
+    return path
+
+
+@pytest.fixture
+def tiny(tiny_db, tmp_path, state):
+    return _settings(tmp_path, tiny_db)
+
+
+def test_a_one_sided_filter_on_a_full_join_works_as_a_left_join(tiny):
+    out = verify_answer(tiny, "select sum(a.x) as s from a full join b on a.id = b.aid where a.flag = 1")
+    assert "GA003" not in _rules(out), out["findings"]   # a rows 7 and 9 have no partner and are kept
+    ga004 = next(f for f in out["findings"] if f["rule"] == "GA004")
+    assert "works as a LEFT JOIN from a" in ga004["message"]
+    both = verify_answer(tiny, "select sum(a.x) as s from a full join b on a.id = b.aid where a.flag = 1 "
+                               "and b.aid > 0")
+    assert "inner join" in next(f for f in both["findings"] if f["rule"] == "GA004")["message"]
+    assert next(f for f in both["findings"] if f["rule"] == "GA003")["measured"]["unmatched_rows"] == 2
+
+
+@pytest.mark.parametrize("cond", ["b.status is distinct from 'z'", "not (b.status is not null)",
+                                  "not (not (b.status is null))"])
+def test_conditions_that_keep_the_nulls_do_not_make_a_left_join_inner(tiny, cond):
+    out = verify_answer(tiny, f"select sum(a.id) as s from a left join b on a.id = b.aid where {cond}")
+    assert "GA004" not in _rules(out) and "GA003" not in _rules(out), out["findings"]
+    rejecting = verify_answer(tiny, "select sum(a.id) as s from a left join b on a.id = b.aid "
+                                    "where not (b.status is null)")
+    assert "GA004" in _rules(rejecting)
+
+
+def test_group_by_a_table_beyond_the_far_table_counts_per_group(tiny):
+    sql = ("select c.cat, sum(a.x) as s from a join bb b on b.aid = a.id join cc c on c.bid = b.id group by c.cat")
+    out = verify_answer(tiny, sql)
+    assert "GA001" not in _rules(out), out["findings"]
+    assert any("per group" in line for line in out["evidence"])
+    same_group = sql.replace("c.cat", "c.kind")      # one kind for both bb rows of an a row: they repeat in it
+    fan = next(f for f in verify_answer(tiny, same_group)["findings"] if f["rule"] == "GA001")
+    assert fan["measured"]["repeated_rows"] == 5 and fan["measured"]["max_matches_per_row"] == 2
+
+
+@pytest.mark.parametrize("from_", ["from a, bb b where b.aid = a.id", "from a cross join bb b where b.aid = a.id",
+                                   "from a join bb b on b.aid = a.id"])
+def test_comma_and_cross_joins_with_a_where_equality_are_measured(tiny, from_):
+    out = verify_answer(tiny, f"select sum(a.x) as s {from_}")
+    assert out["status"] == "fail", out
+    fan = next(f for f in out["findings"] if f["rule"] == "GA001")
+    assert fan["measured"]["extra_rows"] == 5 and "GA008" not in _rules(out)
+
+
+def test_max_checks_is_one_budget_and_unmeasurable_joins_use_no_slot(tiny):
+    sql = "select sum(a.x) as s from a join bb b on b.aid = a.id where a.id not in (select v from nn)"
+    out = verify_answer(tiny, sql, max_checks=1)
+    assert out["queries_run"] == 1
+    null_check = next(n for n in out["not_checked"] if n["check"].startswith("NULL check"))
+    assert null_check["reason"].startswith("max_checks (1)")
+    assert verify_answer(tiny, sql, max_checks=2)["queries_run"] == 2
+    ranged = "select sum(a.x) as s from a join range(1, 5) r(i) on r.i = a.id join bb b on b.aid = a.id"
+    out = verify_answer(tiny, ranged, max_checks=1)
+    assert out["queries_run"] == 1 and "GA001" in _rules(out), out
+
+
+def test_not_in_written_as_not_in_parentheses_is_checked(tiny):
+    for sql in ("select a.id from a where a.id not in (select v from nn)",
+                "select a.id from a where not (a.id in (select v from nn))",
+                "select a.id from a where not ((a.id in (select v from nn)))"):
+        out = verify_answer(tiny, sql)
+        assert out["status"] == "fail" and _rules(out) == ["GA005"], (sql, out)
+
+
+def test_an_empty_answer_adds_up_to_zero(tiny):
+    empty = "select a.x as t from a where a.id > 100"
+    for kwargs in ({"expect_total": 0}, {"against": "select count(*) from a where id > 100"},
+                   {"against": "select sum(x) from a where id > 100"}):
+        out = verify_answer(tiny, empty, total_column="t", **kwargs)
+        assert "GA007" not in _rules(out), (kwargs, out["findings"])
+        assert out["answer_rows"] == 0 and any("no rows" in line for line in out["evidence"])
+    assert "GA007" not in _rules(verify_answer(tiny, empty, grain=["t"], total_column="t", expect_total=0))
+    null_sum = verify_answer(tiny, "select sum(a.x) as t from a where a.id > 100", total_column="t", expect_total=0)
+    miss = next(f for f in null_sum["findings"] if f["rule"] == "GA007")
+    assert "COALESCE" in miss["message"]
+
+
+@pytest.mark.parametrize("sql,kwargs", [
+    ("select salary + 0 from pp where id = 3", {"total_column": "(salary + 0)", "expect_total": 1}),
+    ("select cast(salary as integer) from pp where id = 3", {"total_column": "CAST(salary AS INTEGER)",
+                                                             "expect_total": 1}),
+    ("select sum(x) as t from a", {"total_column": "t", "against": "select max(salary) from pp"}),
+    ("select sum(x) as t from a", {"total_column": "t", "against": "select salary + 0 from pp where id = 3"}),
+])
+def test_a_protected_column_cannot_leak_through_an_expression(tiny_db, tmp_path, state, sql, kwargs):
+    s = _settings(tmp_path, tiny_db, "[policy]\ndeny_columns = ['salary']")
+    out = verify_answer(s, sql, **kwargs)
+    assert out["status"] == "block", out
+    assert "1003" not in json.dumps(out) and "1009" not in json.dumps(out)
+
+
+def test_duplicate_output_names_get_no_total(tiny_db, tmp_path, state):
+    s = _settings(tmp_path, tiny_db, "[policy]\ndeny_columns = ['salary']")
+    out = verify_answer(s, "select 1 as x, salary as x from pp where id = 3", total_column="x_1", expect_total=1)
+    assert out["status"] in ("error", "block") and "1003" not in json.dumps(out), out
+
+
+def test_engine_errors_are_scrubbed_in_the_result_and_the_receipt(tiny_db, tmp_path, state):
+    from gulliver.store import Store
+
+    s = _settings(tmp_path, tiny_db, "[policy]\ndeny_columns = ['pin']")
+    sql = "select sum(a.x) as t from a join pp p on p.id = a.id where cast(p.pin as int) > 0"
+    out = verify_answer(s, sql)
+    assert out["not_checked"], out
+    assert "abc_" not in json.dumps(out)
+    receipts = list(Store(s.state_dir).receipts_dir.glob("*.json"))
+    assert receipts and not any("abc_" in r.read_text(encoding="utf-8") for r in receipts)
+
+
+def test_arguments_are_checked_before_any_measuring_statement(tiny, monkeypatch):
+    from gulliver import features
+
+    calls = []
+    real = features._gated_run
+    monkeypatch.setattr(features, "_gated_run", lambda *a, **k: calls.append(a[3]) or real(*a, **k))
+    sql = "select a.flag, sum(a.x) as s from a join bb b on b.aid = a.id where a.id not in (select v from nn) group by 1"
+    for kwargs in ({"grain": ["nope"]}, {"total_column": "s", "against": "select 1, 2"},
+                   {"total_column": "s", "against": "delete from a"}):
+        out = verify_answer(tiny, sql, **kwargs)
+        assert out["status"] == "error" and calls == [], (kwargs, out, calls)
+    out = verify_answer(tiny, sql, total_column="s", against="select x from a")   # 10 rows: known only after it runs
+    assert out["status"] == "fail" and out["receipt_id"] and out["queries_run"] >= 3
+    assert any(n["check"] == "against query" and "exactly one row" in n["reason"] for n in out["not_checked"])
+
+
+def test_a_join_inside_a_cte_or_derived_table_without_its_own_aggregate_is_not_called_safe(tiny):
+    for sql in ("with j as (select a.x, a.flag from a join bb b on b.aid = a.id) select flag, sum(x) as s from j "
+                "group by flag",
+                "select sum(j.x) as s from (select a.x from a join bb b on b.aid = a.id) j"):
+        out = verify_answer(tiny, sql)
+        assert out["status"] == "warn", (sql, out)
+        assert any(n["check"].startswith("joins in the") for n in out["not_checked"])
+    plain = verify_answer(tiny, "with j as (select a.x, b.id from a join bb b on b.aid = a.id) select * from j")
+    assert plain["status"] == "ok" and "1 join(s)" in plain["evidence"][0]
+
+
+def test_huge_queries_are_refused_before_analysis(tiny):
+    chain = " ".join(f"join a t{n} on t{n}.id = t{n - 1}.id" for n in range(1, 70))
+    out = verify_answer(tiny, f"select count(*) as n, sum(t1.x) as s from a t0 {chain}")
+    assert out["status"] == "error" and "at most 64" in out["error"]
+    chain = " ".join(f"join a t{n} on t{n}.id = t{n - 1}.id" for n in range(1, 60))
+    sums = ", ".join(f"sum(t{n}.x)" for n in range(60))
+    out = verify_answer(tiny, f"select count(*) as n, {sums} from a t0 {chain}", max_checks=0)
+    assert out["status"] == "warn" and out["queries_run"] == 0
+
+
+def test_the_result_is_bounded(tiny):
+    conds = " and ".join(f"a.id + {n} not in (select v from nn)" for n in range(60))
+    out = verify_answer(tiny, f"select count(*) as n from a where {conds}", max_checks=0)
+    assert len(out["not_checked"]) == answer_check.MAX_LIST and out["truncated"] == {"not_checked": 10}
+    assert out["status"] == "warn"
+
+
+def test_the_markdown_receipt_of_a_passing_verify(shop, tmp_path):
+    from gulliver.receipts import render_markdown
+    from gulliver.store import Store
+
+    sql = ("select o.order_id, sum(p.paid) as paid from orders o join payments p on p.order_id = o.order_id "
+           "group by o.order_id")
+    out = verify_answer(shop, sql, grain=["order_id"], total_column="paid", expect_total=1863333.2, tolerance=1e-6)
+    assert out["status"] == "ok" and all(c["passed"] for c in out["checks"])
+    assert "sql" not in out
+    text = render_markdown(Store(shop.state_dir).load_receipt(out["receipt_id"]))
+    assert "FAIL" not in text and "Every measured check passed" in text
+    assert "join payments p on p.order_id" in text            # the verified SQL, in the SQL block
+    table = text.split("## Data quality checks")[1].split("###")[0]
+    assert all(line.startswith("|") for line in table.strip().splitlines())   # SQL is not pasted into a cell
+
+
+def test_the_rules_resource_and_llms_txt_know_verify_answer():
+    from pathlib import Path
+
+    from gulliver.mcp_native import STATUS_TABLE, rules_markdown
+
+    root = Path(__file__).resolve().parents[1]
+    fail_row = next(line for line in STATUS_TABLE.splitlines() if line.startswith("| `fail`"))
+    assert "gulliver_verify_answer" in fail_row
+    for name in ("AGENTS.md", "llms.txt"):
+        assert fail_row in (root / name).read_text(encoding="utf-8"), name
+    assert "6. Before you present a number" in rules_markdown()
+    assert "gulliver_verify_answer" in (root / "llms.txt").read_text(encoding="utf-8").split("## The loop")[1]
