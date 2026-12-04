@@ -146,6 +146,31 @@ def _print_human(result: dict[str, Any]) -> None:
             print(f"  {'  ' * (a['depth'] - 1)}{a['model']}: {cols}{star}  <- {', '.join(a['via'])}")
         print(f"\nnext: {result.get('next_step', '')}")
         return
+    if "edges" in result:
+        models = result.get("models") or []
+        sources = result.get("sources") or []
+        header = f"{len(models)} model(s), {len(sources)} source(s)"
+        if sources:
+            header += ": " + ", ".join(sources)
+        print(header)
+        for m in models:
+            line = f"  {m['name']}"
+            if m.get("upstream"):
+                line += f"  <- {', '.join(m['upstream'])}"
+            cols = [c for c in m.get("columns") or [] if c != "*"]
+            if cols:
+                line += f"  columns: {', '.join(cols)}"
+            if m.get("select_star_from"):
+                line += "  [SELECT *]"
+            print(line)
+        for name in result.get("cycles") or []:
+            print(f"  cycle: {name}")
+        errors = result.get("errors") or {}
+        items = errors.items() if isinstance(errors, dict) else [(e, "") for e in errors]
+        for name, error in items:
+            print(f"  error: {name}: {error}" if error else f"  error: {name}")
+        print(f"\nnext: {result.get('next_step', '')}")
+        return
     if "strategy" in result:
         print(f"Strategy: {result['strategy']}")
         for r in result.get("reasons") or []:

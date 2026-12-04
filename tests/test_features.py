@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import duckdb
 import pytest
 
@@ -165,6 +167,35 @@ def test_impact_cli(models, capsys):
     assert "No model reads or is named stg_evnts. Did you mean stg_events?" in capsys.readouterr().out
     assert main(["impact", "stg_events.amonut", "--models", models]) == 0
     assert "Model stg_events has no column amonut. Did you mean amount?" in capsys.readouterr().out
+
+
+def test_lineage_cli_human_output(models, capsys):
+    assert main(["lineage", "--models", models]) == 0
+    out = capsys.readouterr().out
+    assert "{" not in out
+    assert "5 model(s), 2 source(s): raw.events, raw.users" in out
+    for name in ("stg_events", "stg_users", "fct_revenue", "user_ltv", "country_report"):
+        assert f"  {name}" in out
+    assert "  stg_events  <- raw.events  columns: amount, event_id, event_type, ts, user_id" in out
+    assert "next: Call gulliver_impact with a table or table.column" in out
+
+
+def test_lineage_cli_json_unchanged(models, capsys):
+    assert main(["lineage", "--models", models, "--json"]) == 0
+    printed = json.loads(capsys.readouterr().out)
+    assert printed == json.loads(json.dumps(features.lineage_overview(models), default=str))
+
+
+def test_lineage_cli_shows_unparseable_model(tmp_path, capsys):
+    folder = tmp_path / "models"
+    folder.mkdir()
+    (folder / "good.sql").write_text("select user_id from {{ source('raw', 'users') }}", encoding="utf-8")
+    (folder / "broken.sql").write_text("select from where ((( not valid sql", encoding="utf-8")
+    assert main(["lineage", "--models", str(folder)]) == 0
+    out = capsys.readouterr().out
+    assert "{" not in out
+    assert "error: broken:" in out
+    assert "next: Call gulliver_impact with a table or table.column" in out
 
 
 def test_empty_models_folder_refused_by_impact_and_lineage(tmp_path, capsys):
