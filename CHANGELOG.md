@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.1 - 2026-12-04
+
+### Changed
+- Release tooling only: the `gulliver-mcp` npm launcher is now published through npm trusted publishing from the release workflow. No code changes.
+
 ## 0.6.0 - 2026-12-04
 
 ### Added
