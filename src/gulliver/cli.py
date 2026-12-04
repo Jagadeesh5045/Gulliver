@@ -616,7 +616,9 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
                     older_than_td = parse_period(args.older_than)
                 except ValueError as exc:
                     return _emit(
-                        {"status": "error", "error": f"--older-than: {exc}", "next_step": "Check the arguments."},
+                        {"status": "error", "error": f"--older-than: {exc}",
+                         "next_step": "Give a number with a unit, for example --older-than 30d (m, h, d or w). "
+                         "Add --dry-run to see what would be removed first."},
                         args.json,
                     )
                 result = runaway.prune(settings, older_than=older_than_td,
