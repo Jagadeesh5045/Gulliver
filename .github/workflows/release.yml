@@ -128,6 +128,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24  # ships npm 11, which trusted publishing needs
+          registry-url: https://registry.npmjs.org
       - name: Publish the launcher to npm (trusted publishing; a warning when it is not set up)
         working-directory: npm
         env:
@@ -137,7 +141,6 @@ jobs:
             echo "gulliver-mcp@${VERSION} is already on npm"
             exit 0
           fi
-          npm install -g npm@11
           if ! npm publish --provenance --access public; then
             echo "::warning::npm refused the publish. On npmjs.com: package gulliver-mcp, Settings, Trusted Publisher, GitHub Actions, user laaielichter, repository Gulliver (exactly this spelling), workflow release.yml, environment pypi. Then run this workflow by hand."
           fi
