@@ -370,11 +370,11 @@ def test_explain_masks_secret_shaped_text_in_the_plan(odd):
     _no_raw_values(shown)
     # the plan fields that quote SQL text, as Postgres writes them
     nodes = [{"id": "0", "op": "Seq Scan", "filter": f"((note <> '{SECRET}'::text) AND (g = 1))",
-              "sort_key": ["id", "(note || 'tk_live_0123456789abcdef'::text)"], "est_rows": 5}]
+              "sort_by": ["id", "(note || 'tk_live_0123456789abcdef'::text)"], "est_rows": 5}]
     found = guard.mask_plan_text(odd, odd.connection(None), nodes, plan._PLAN_TEXT)
     assert found and "ticket" in " ".join(found)
     _no_raw_values(nodes)
-    assert "(g = 1)" in nodes[0]["filter"] and nodes[0]["sort_key"][0] == "id" and nodes[0]["est_rows"] == 5
+    assert "(g = 1)" in nodes[0]["filter"] and nodes[0]["sort_by"][0] == "id" and nodes[0]["est_rows"] == 5
 
 
 # -- cancelling ------------------------------------------------------------------------------------------------

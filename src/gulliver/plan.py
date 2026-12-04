@@ -44,7 +44,7 @@ RELATED_LINT = {
     "GX004": ("GV003",),
     "GX005": ("GV008", "GV003"),
 }
-_PLAN_TEXT = ("filter", "index_cond", "condition", "join_filter", "sort_key")   # plan fields that quote SQL text
+_PLAN_TEXT = ("filter", "index_cond", "condition", "join_filter", "sort_by")   # plan fields that quote SQL text
 BIG_TABLE_ROWS = 100_000          # GX001: tables smaller than this are cheap to scan
 SELECTIVE_SHARE = 0.2             # GX001: the filter keeps at most this share of the table
 BIG_SORT_ROWS = 1_000_000         # GX002 (estimated): rows sorted or hashed without a known memory limit
@@ -79,18 +79,16 @@ def _pg_node(node: dict[str, Any], path: str) -> dict[str, Any]:
         out["table"] = f"{schema}.{node['Relation Name']}" if schema and schema != "public" else node["Relation Name"]
     if actual is not None:
         out["actual_rows"] = actual * loops
-    for key, name in (("Filter", "filter"), ("Index Cond", "index_cond"), ("Hash Cond", "condition"),
-                      ("Merge Cond", "condition"), ("Join Filter", "join_filter"), ("Join Type", "join_type"),
-                      ("Index Name", "index"), ("Sort Method", "sort_method"), ("Sort Space Type", "sort_space"),
-                      ("Parent Relationship", "side")):
-        if node.get(key) is not None:
-            out[name] = node[key]
-    if node.get("Sort Key"):
-        out["sort_key"] = node["Sort Key"]
-    for key, name in (("Sort Space Used", "sort_kb"), ("Hash Batches", "hash_batches"),
-                      ("HashAgg Batches", "hash_batches"), ("Disk Usage", "disk_kb"),
-                      ("Temp Written Blocks", "temp_blocks"), ("Rows Removed by Filter", "rows_removed")):
-        value = _int(node.get(key))
+    for field, name in (("Filter", "filter"), ("Index Cond", "index_cond"), ("Hash Cond", "condition"),
+                        ("Merge Cond", "condition"), ("Join Filter", "join_filter"), ("Join Type", "join_type"),
+                        ("Index Name", "index"), ("Sort Method", "sort_method"), ("Sort Space Type", "sort_space"),
+                        ("Parent Relationship", "side"), ("Sort Key", "sort_by")):
+        if node.get(field) is not None:
+            out[name] = node[field]
+    for field, name in (("Sort Space Used", "sort_kb"), ("Hash Batches", "hash_batches"),
+                        ("HashAgg Batches", "hash_batches"), ("Disk Usage", "disk_kb"),
+                        ("Temp Written Blocks", "temp_blocks"), ("Rows Removed by Filter", "rows_removed")):
+        value = _int(node.get(field))
         if value is not None:
             out[name] = value * loops if name == "rows_removed" else value
     out["children"] = [_pg_node(child, f"{path}.{i}") for i, child in enumerate(node.get("Plans") or [])
@@ -110,9 +108,9 @@ def _duck_node(node: dict[str, Any], path: str) -> dict[str, Any]:
     if table:
         short = ".".join(str(table).split(".")[1:]) if str(table).count(".") >= 2 else str(table)
         out["table"] = short.removeprefix("main.")
-    for key in ("operator_cardinality", "intermediate_rows"):
-        if key in node and _int(node[key]) is not None:
-            out["actual_rows"] = _int(node[key])
+    for field in ("operator_cardinality", "intermediate_rows"):
+        if field in node and _int(node[field]) is not None:
+            out["actual_rows"] = _int(node[field])
             break
     if extra.get("Filters"):
         out["filter"] = extra["Filters"]
@@ -121,7 +119,7 @@ def _duck_node(node: dict[str, Any], path: str) -> dict[str, Any]:
     if extra.get("Join Type"):
         out["join_type"] = extra["Join Type"]
     if extra.get("Order By"):
-        out["sort_key"] = extra["Order By"]
+        out["sort_by"] = extra["Order By"]
     if _int(node.get("rows_scanned")) is not None:
         out["rows_scanned"] = _int(node.get("rows_scanned"))
     out["children"] = [_duck_node(child, f"{path}.{i}") for i, child in enumerate(_duck_children(node))]
@@ -171,11 +169,11 @@ def _rows(node: dict[str, Any]) -> int | None:
 def _table_rows(table: str | None, infos: dict[str, dict]) -> int | None:
     if not table:
         return None
-    for key in (table.lower(), table.split(".")[-1].lower()):
-        if key in infos and infos[key].get("rows") is not None:
-            return int(infos[key]["rows"])
-    for key, info in infos.items():
-        if key.split(".")[-1] == table.split(".")[-1].lower() and info.get("rows") is not None:
+    for field in (table.lower(), table.split(".")[-1].lower()):
+        if field in infos and infos[field].get("rows") is not None:
+            return int(infos[field]["rows"])
+    for field, info in infos.items():
+        if field.split(".")[-1] == table.split(".")[-1].lower() and info.get("rows") is not None:
             return int(info["rows"])
     return None
 

@@ -60,7 +60,7 @@ prediction. Gulliver never creates an index: the `ddl` is for a human to review,
 
 ## Limits
 
-- Plan nodes quote parts of the SQL (`filter`, `condition`, `sort_key`). Secret-shaped text in them, including
+- Plan nodes quote parts of the SQL (`filter`, `condition`, `sort_by`). Secret-shaped text in them, including
   your own `[policy.patterns]` of kind `secret`, is masked like in a result preview, with a note.
 - Over MCP a cancelled `analyze` call stops the query on DuckDB.
 - The thresholds are fixed numbers, not tuned per database.
