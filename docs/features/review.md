@@ -62,6 +62,11 @@ covers `breaking_with_downstream`; `new_lint_warning` also covers `new_lint_erro
 `--fail-on`, `--max-increase-pct`, `--max-increase-usd` and `--runs-per-day` override the file for one run;
 `--fail-on none` reports without blocking.
 
+With a dbt manifest of the branch (`--manifest` next to `--models`, or `--manifest-head`) the review adds the dbt
+project rules GP001-GP004 (flag `project_rule`) and the dbt exposures the change reaches (flag `exposure`); both
+give `warn` unless you put them in `fail_on`. `project_rules = false` turns the rules off. See
+[dbt-project-rules.md](dbt-project-rules.md).
+
 ## Example report
 
 ```markdown

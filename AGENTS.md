@@ -23,9 +23,17 @@ real table (DuckDB, BigQuery, Snowflake or Postgres), especially when you do not
 | `gulliver_check` | `gulliver check table --unique id ...` / `gulliver check NAME` / `gulliver check --all` | data quality in one scan; define once in gulliver.toml [checks.<name>]; opt-in `--samples N` adds separately gated, guarded examples (status `fail` if a check fails) |
 | `gulliver_top` | `gulliver top --json` | find the repeated queries that cost the most, with priced same-rows fixes |
 | `gulliver_review` | `gulliver review --models DIR --base origin/main --json` | before opening a PR: new lint, breaking changes, downstream impact and cost delta of the changed models (`block` = do not merge) |
+| `gulliver_migration_lint` | `gulliver lint --migrations PATH... --json` | lint DDL / a migration before it runs: locks, table rewrites, dropped or renamed columns (GM001-GM012), ranked by table size with a connection |
+| `gulliver_test` | `gulliver test MODEL.sql --given events.csv --expect out.csv --json` | unit-test a model on fixture rows in a private in-memory DuckDB (`fail` = rows differ); `--generate DIR` writes starting fixtures |
 | `gulliver_inspect` with `sensitive: true` | `gulliver inspect [table] --sensitive [--scan N] --json` | find columns that hold personal data or secrets, and the policy for each (mask, hash, deny) |
 | `gulliver_fix` with `verify: true` | `gulliver fix "SQL" --verify --json` | test each rewrite on generated edge-case data; read `changes[].verified_on_generated_data` and `counterexample`; a `dropped` change is a Gulliver bug |
 | `gulliver_status` (see `caller`) | `gulliver spend --by agent\|day\|table` | see your own spend and limits; humans get spend per agent, day or table |
+| `gulliver_explain` | `gulliver explain "SQL" [--analyze] --json` | read the query plan as findings (GX001-GX005) and get index candidates; `--analyze` executes the query and only runs inside the budget gate |
+| `gulliver_profile` | `gulliver profile table [--where ...] --json` | see what columns hold (nulls, distinct, min/max, top values, histogram) in one budget-checked scan |
+| `gulliver_query` | `gulliver query [NAME -p k=v] --json` | list or run the named, parameterized queries a human defined in `gulliver.toml` |
+| `gulliver_inspect` with `search` | `gulliver inspect --search TEXT --detail names\|summary\|columns [--offset N] --json` | find tables by table or column name; ask for names first, then more detail |
+| `gulliver_diff` with `values` / `profile` | `gulliver diff ... --values 5 --profile` | see left vs right values for a few changed keys (guarded) and a column profile of both sides |
+| `gulliver_top` with `indexes: true` | `gulliver top --indexes --json` | index candidates priced by the share of the workload they could help |
 | (CLI only) | `gulliver lint models/ --json` / `gulliver fix --check models/` | lint every SQL file in a repo with line numbers; list proven same-rows rewrites |
 | (human) | `gulliver selftest security --json` | check the read-only gate itself: the bypass test set and the DuckDB sandbox (`fail` if a check fails) |
 | (human) | `gulliver audit verify [--head HASH]` | verify the hash chain over the ledger, receipts and approvals (`fail` if tampered) |
@@ -75,6 +83,14 @@ Do not run the same query again and again. If `gulliver_run` returns `block` wit
   do not merge; report the flags.
 - When asked what costs the most: `gulliver_top`. Offer only the `fixed_sql` it marks as the same rows, and say
   whether the saving is `exact` or `heuristic`.
+- `gulliver_diff` without `columns` returns `warn` and `identical: false` when one side has columns the other
+  lacks (`column_differences`), even when the shared columns match (`shared_columns_identical: true`). Values are
+  compared as text; `type_differences` and `status: warn` tell you when a column's type differs between the sides.
+- Table names that need quotes work quoted or plain in `inspect`, `check`, `diff` and `profile` (`"my table"`,
+  `my table`, `"order"`); views can be inspected. A name with anything after it (`events x`, `events;drop`) is
+  not found.
+- Over MCP, an argument a tool does not have is refused with `status: error` and `valid_arguments`; fix the name
+  and call again. `status: error` results have `isError: true`.
 
 On the CLI, `--dialect` for `lint`, `fix`, `lineage`, `impact` and `top` accepts only `duckdb`, `postgres`,
 `bigquery` or `snowflake`. Other values exit `2` and list the valid choices on stderr, even with `--json`.

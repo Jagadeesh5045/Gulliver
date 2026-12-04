@@ -5,6 +5,10 @@
 Gulliver gives AI agents a dress rehearsal for SQL: estimate the cost, rehearse on 1% → 3% → 10% of the data,
 predict what 100% will do, and only run the full query inside a budget. Local-first, open source, MCP + CLI.
 
+The server has 21 MCP tools: the query loop (inspect, lint, fix, preflight, rehearse, run, receipt) and pipeline
+tools for impact, drift, diff, checks, PR review, query plans (`gulliver_explain`), column profiles, saved queries,
+model unit tests and migration lint. `--toolset core` loads only the 8 query tools.
+
 This npm package is a small launcher. Gulliver itself is written in Python and published on PyPI as
 [`gulliver-mcp`](https://pypi.org/project/gulliver-mcp/). The launcher starts the matching Python version for you.
 

@@ -21,7 +21,8 @@ EXIT = {"ok": 0, "warn": 0, "skipped": 0, "error": 1, "block": 2, "needs_rehears
 
 def _read_sql(args: argparse.Namespace) -> str:
     if getattr(args, "file", None):
-        return Path(args.file).read_text(encoding="utf-8")
+        # utf-8-sig: editors on Windows save .sql files with a byte order mark
+        return Path(args.file).read_text(encoding="utf-8-sig")
     if args.sql == "-" or (args.sql is None and not sys.stdin.isatty()):
         return sys.stdin.read()
     if not args.sql:
@@ -144,6 +145,12 @@ def _print_human(result: dict[str, Any]) -> None:
             cols = ", ".join(a["columns"]) or "(whole model / filters)"
             star = " [SELECT *]" if a.get("select_star") else ""
             print(f"  {'  ' * (a['depth'] - 1)}{a['model']}: {cols}{star}  <- {', '.join(a['via'])}")
+        if result.get("exposures"):
+            from .exposures import describe
+
+            print(f"Exposures reached ({result.get('exposures_total', len(result['exposures']))}):")
+            for x in result["exposures"]:
+                print(f"  {describe(x)}  <- {', '.join(x['via'])}")
         print(f"\nnext: {result.get('next_step', '')}")
         return
     if "strategy" in result:
@@ -243,10 +250,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--metadata", action="store_true", help="Files mode: read table metadata from the connection "
                                                            "(partitions for GV004, column types for same-rows fixes)")
     p.add_argument("-o", "--output", metavar="PATH", help="Files mode: write the report to PATH (e.g. gulliver.sarif)")
+    p.add_argument("--migrations", action="store_true",
+                   help="Also check DDL with the migration rules (GM001+: locks, rewrites, drops); the SQL may hold "
+                        "several statements. With --metadata the findings are ranked by table size")
 
     p = sub.add_parser("rules", help="List the lint rules (id, name, default severity, autofix)")
     p.add_argument("--format", choices=["text", "markdown", "json"], default="text",
                    help="Output format (default text; markdown = README table; --json = json)")
+    p.add_argument("--family", choices=["scale", "migration", "dbt", "all"], default="scale",
+                   help="scale (GV, default), migration (GM), dbt (GP) or all")
 
     p = sub.add_parser("fix", help="Rewrite SQL to be cheaper, and say if the rows stay exactly the same")
     p.add_argument("sql", nargs="*", help="SQL text, '-' to read stdin, or .sql files and folders with --check/--write")
@@ -311,6 +323,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("lineage", help="Model graph and column lineage of a folder of SQL models")
     models_args(p, sorted(DIALECTS))
+    p.add_argument("--format", choices=["openlineage", "mermaid"], default=None,
+                   help="Export instead: OpenLineage events (one JSON object per line) or a Mermaid graph")
+    p.add_argument("--namespace", default=None, help="OpenLineage namespace for jobs and datasets (default gulliver)")
 
     p = sub.add_parser("impact", help="What breaks downstream if a table or column changes")
     p.add_argument("target", help="table or table.column, e.g. raw.events.user_id")
@@ -361,6 +376,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-null", action="append", help="col=PCT: at most this %% of rows may be NULL (repeatable)")
     p.add_argument("--relationship", action="append", dest="relationships",
                    help="col=table.col or col=schema.table.col: every non-NULL value must exist there (repeatable)")
+    p.add_argument("--anomaly", action="store_true", default=None,
+                   help="Also compare row count, NULL rates and freshness with this check's own history "
+                        "(median/MAD band over the last runs in .gulliver/checks)")
     p.add_argument("--samples", type=int, choices=range(21), default=0,
                    help="Up to N offending values per failed unique/accepted/range/relationship check "
                         "(0-20; extra gated queries)")
@@ -404,15 +422,35 @@ def build_parser() -> argparse.ArgumentParser:
     review_arguments(sub.add_parser("review", help="PR gate: lint, change type, downstream impact and cost of the "
                                                    "SQL models a branch changes (exit code 2 = do not merge)"))
 
+    p = sub.add_parser("test", help="Unit-test a SQL model on fixture rows in a private in-memory DuckDB "
+                                    "(exit code 4 when the rows differ)")
+    p.add_argument("model", help="The model's .sql file (dbt ref/source/config allowed), or '-' for stdin")
+    p.add_argument("--given", action="append", metavar="[TABLE=]FILE.csv",
+                   help="Fixture rows for a table the model reads; the table is the file name, or TABLE= (repeatable)")
+    p.add_argument("--expect", metavar="FILE.csv", help="The rows the model must return (order does not count)")
+    p.add_argument("--key", help="Key column(s), comma-separated: a changed row then shows the cells that differ")
+    p.add_argument("--generate", metavar="DIR", help="Write edge-case fixtures for every table the model reads, and "
+                                                     "expected.csv with today's result, into DIR")
+    p.add_argument("--seed", type=int, default=0, help="Seed for --generate; the same seed gives the same fixtures")
+    p.add_argument("--dialect", default=None, choices=sorted(DIALECTS),
+                   help="duckdb, postgres, bigquery or snowflake (default duckdb)")
+
     p = sub.add_parser("tools", help="Print tool definitions for MCP, OpenAI or Gemini function calling")
     p.add_argument("--format", choices=["mcp", "openai", "gemini"], default="mcp")
     p.add_argument("--toolset", default="all", help="all, core, pipeline, or a comma list of those and tool names")
+
+    from .cli_extra import add_arguments as extra_arguments
+
+    extra_arguments(sub, _add_sql_args, sorted(DIALECTS))
 
     p = sub.add_parser("mcp", help="Start the MCP server (same as gulliver-mcp)")
     p.add_argument("--http", action="store_true", help="Serve over HTTP instead of stdio")
     p.add_argument("--host", default="127.0.0.1", help="HTTP host to bind when using --http (default: 127.0.0.1)")
     p.add_argument("--port", type=int, default=8765, help="HTTP port to bind when using --http (default: 8765)")
     p.add_argument("--toolset", default="all", help="all, core, pipeline, or a comma list of those and tool names")
+    p.add_argument("--allowed-host", action="append", default=[], metavar="NAME[:PORT]",
+                   help="With --http: only serve requests whose Host header is this name (repeatable). A --host "
+                        "other than loopback needs this or the GULLIVER_MCP_TOKEN environment variable")
     return parser
 
 
@@ -458,7 +496,20 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
 
             files_flags = args.command == "lint" and bool(
                 args.format not in (None, "text", "json") or args.fail_on or args.exclude or args.warn_unused_ignores
-                or args.metadata or args.output or args.baseline or args.write_baseline)
+                or args.metadata or args.output or args.baseline or args.write_baseline or args.compiled)
+            if args.command == "lint" and args.migrations and (args.file or not lint_report.path_mode(args.sql)):
+                from . import migrations
+
+                if len(args.sql or []) > 1:
+                    raise ValueError("Give the migration SQL as one quoted string, or .sql files and folders")
+                args.sql = args.sql[0] if args.sql else None
+                settings = load_settings(config_path=args.config, dsn=args.dsn) if args.metadata else None
+                conn_name = (args.connection or settings.default_connection) if settings is not None else None
+                result = migrations.lint_for_agent(settings, _read_sql(args), args.dialect, conn_name)
+                if args.json:
+                    return _emit(result, True)
+                print(migrations.render_text(result))
+                return EXIT.get(str(result.get("status")), 1)
             if args.command == "fix" and (args.check or args.write):
                 if not args.sql:
                     raise ValueError("gulliver fix --check/--write needs .sql files or folders")
@@ -505,8 +556,37 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
 
             dialect = args.dialect or "duckdb"
             if args.command == "lineage":
-                return _emit(features.lineage_overview(args.models, args.manifest, dialect), args.json)
-            return _emit(features.impact(args.target, args.models, args.manifest, dialect), args.json)
+                result = features.lineage_overview(args.models, args.manifest, dialect, fmt=args.format,
+                                                   namespace=args.namespace, compiled=args.compiled)
+                if args.format and not args.json and result.get("status") in ("ok", "warn"):
+                    if args.format == "mermaid":
+                        print(result["mermaid"], end="")
+                    else:
+                        for event in result["events"]:
+                            print(json.dumps(event, separators=(",", ":")))
+                    return EXIT.get(str(result.get("status")), 1)
+                return _emit(result, args.json)
+            return _emit(features.impact(args.target, args.models, args.manifest, dialect, compiled=args.compiled),
+                         args.json)
+        if args.command == "test":
+            from . import modeltest
+
+            if args.model == "-":
+                args.sql, args.file = "-", None
+            else:
+                args.sql, args.file = None, args.model
+            try:   # only for the result policy (masking, custom patterns); a test needs no connection
+                test_settings = load_settings(config_path=args.config, dsn=args.dsn)
+            except ConfigError:
+                test_settings = None
+            result = modeltest.for_agent(_read_sql(args), given=args.given, expect=args.expect,
+                                         key=[k.strip() for k in args.key.split(",") if k.strip()] if args.key else None,
+                                         dialect=args.dialect or "duckdb", generate_dir=args.generate, seed=args.seed,
+                                         settings=test_settings, connection=args.connection)
+            if args.json:
+                return _emit(result, True)
+            print(modeltest.render_text(result))
+            return EXIT.get(str(result.get("status")), 1)
         if args.command == "review":
             from .review import cli as review_cli
 
@@ -532,7 +612,8 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
             from . import workload
 
             result = workload.top(settings, source=args.source, connection=conn, days=args.days, limit=args.limit,
-                                  analyze=args.analyze, rank_by=args.rank_by, path=args.path, dialect=args.dialect)
+                                  analyze=args.analyze, rank_by=args.rank_by, path=args.path, dialect=args.dialect,
+                                  indexes=args.indexes)
             if not args.json:
                 text = workload.render_text(result)
                 if getattr(args, "output", None):
@@ -560,7 +641,8 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
                 _write_output(args, result.get("sql"))
             elif args.command == "diff":
                 result = features.diff(settings, args.left, args.right, csv(args.key) or [], connection=conn,
-                                       right_connection=args.right_connection, columns=csv(args.columns))
+                                       right_connection=args.right_connection, columns=csv(args.columns),
+                                       values=args.values, profile=args.profile)
             elif args.command == "incremental":
                 result = features.incremental(settings, _read_sql(args), connection=conn,
                                               time_column=args.time_column, unique_key=csv(args.unique_key),
@@ -595,7 +677,8 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
                                             unique=args.unique, not_null=args.not_null, accepted=args.accepted,
                                             ranges=args.ranges, fresh=args.fresh, min_rows=args.min_rows,
                                             max_change_pct=args.max_change, samples=args.samples,
-                                            max_null=args.max_null, relationships=args.relationships)
+                                            max_null=args.max_null, relationships=args.relationships,
+                                            anomaly=args.anomaly)
             return _emit(result, args.json)
         if args.command == "calibration":
             from .calibration import calibration, render_calibration
@@ -637,6 +720,11 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
             else:
                 print(text, end="")
             return 0
+        from .cli_extra import dispatch as extra_dispatch
+
+        handled = extra_dispatch(args, settings, conn, _read_sql, _emit, EXIT)
+        if handled is not None:
+            return handled
         if args.command == "status":
             result = core.status(settings, args.connection)
         elif args.command == "inspect" and (args.sensitive or args.scan):
@@ -699,6 +787,10 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
         return _emit({"status": "error", "error": str(exc), "next_step": "Fix gulliver.toml or the flags."}, args.json)
     except ValueError as exc:
         return _emit({"status": "error", "error": str(exc), "next_step": "Check the arguments."}, args.json)
+    except RecursionError:
+        from .sqlsafety import TOO_DEEP
+
+        return _emit({"status": "error", "error": TOO_DEEP, "next_step": "Flatten the SQL and try again."}, args.json)
     except KeyboardInterrupt:
         return 130
 

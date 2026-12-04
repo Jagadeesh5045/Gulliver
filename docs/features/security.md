@@ -23,6 +23,13 @@ A glob name that starts with `?` or `[` is refused outright. For `*` and `**` Gu
 right now (hidden names included, as DuckDB does) and refuses the query when any match is hidden, or resolves
 outside the allowed folders. `..` after a glob character is refused.
 
+**Credential files.** Inside an allowed folder, files that hold credentials by convention are still refused:
+the `gulliver.toml` in use (whatever its name, also through a symlink), any `gulliver.toml`, `*.env`, `*.pem`,
+`*.key`, `*.p12`, `*.pfx`, `*.tfvars`, SSH private keys (`id_rsa`, `id_ed25519`, ...), `credentials.json` and
+`secrets.toml` / `.json` / `.yaml`. A glob that matches one of them is refused as a whole. The same files are
+never read as input by Gulliver itself: a `gulliver test` fixture (`--given`, `--expect`) or a file under
+`--compiled` that is one of them, or a link to one, is refused or skipped.
+
 **Default folders.** Without `allowed_paths`, the database folder and the current folder are allowed, except
 when one of them is `/`, the home folder or a folder above it (MCP clients often start servers in `/` or in the
 home folder). That folder is then left out; set `allowed_paths` to open it. `gulliver selftest security` fails

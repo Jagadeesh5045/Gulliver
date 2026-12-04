@@ -21,6 +21,9 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlglot import exp as sqlglot_exp
 
 from . import core
+from .cancel import CancelToken
+from .cancel import reset as cancel_reset
+from .cancel import use as cancel_use
 from .lint import RULES
 from .store import Store
 
@@ -66,7 +69,7 @@ CORE_TOOLS = ("gulliver_status", "gulliver_inspect", "gulliver_lint", "gulliver_
               "gulliver_rehearse", "gulliver_run", "gulliver_receipt")
 PIPELINE_TOOLS = ("gulliver_status", "gulliver_inspect", "gulliver_receipt", "gulliver_impact", "gulliver_drift",
                   "gulliver_diff", "gulliver_translate", "gulliver_incremental", "gulliver_check", "gulliver_top",
-                  "gulliver_review")
+                  "gulliver_review", "gulliver_migration_lint", "gulliver_test")
 TOOLSETS = {"core": CORE_TOOLS, "pipeline": PIPELINE_TOOLS}
 
 
@@ -452,13 +455,39 @@ def run_with_approval(settings: Any, sql: str, connection: str | None = None, ma
 
 
 async def run_tool(guard: Any, ctx: Any, **kwargs: Any) -> dict[str, Any]:
-    import anyio
 
     for key in ("probe", "answer"):  # a sentinel default that mcp did not fill means "nothing to ask"
         if isinstance(kwargs.get(key), _ServerFilled):
             kwargs[key] = None
     client = client_name(ctx) if kwargs.get("probe") else None
-    return await anyio.to_thread.run_sync(functools.partial(guard, run_with_approval, client=client, **kwargs))
+    return await _cancellable(functools.partial(guard, run_with_approval, client=client, **kwargs))
+
+
+async def _cancellable(work: Any) -> Any:
+    """Run `work` in a worker thread. When the client cancels the request (`notifications/cancelled`), stop
+    waiting and interrupt the engine, so the query does not keep running in the database."""
+    import anyio
+
+    token = CancelToken()
+
+    def run() -> Any:
+        marker = cancel_use(token)
+        try:
+            return work()
+        finally:
+            cancel_reset(marker)
+
+    try:
+        return await anyio.to_thread.run_sync(run, abandon_on_cancel=True)
+    except anyio.get_cancelled_exc_class():
+        token.cancel()
+        raise
+
+
+async def cancellable(guard: Any, fn: Any, *args: Any, **kwargs: Any) -> Any:
+    """A tool that runs a query (profile, a named query, explain analyze, a model test) in a worker thread, so a
+    client that cancels the call also stops the engine."""
+    return await _cancellable(functools.partial(guard, fn, *args, **kwargs))
 
 
 # -- progress -----------------------------------------------------------------------------------------------
@@ -475,7 +504,7 @@ async def rehearse_tool(guard: Any, ctx: Any, **kwargs: Any) -> dict[str, Any]:
         except Exception:  # progress is best effort; it must never break the rehearsal
             pass
 
-    return await anyio.to_thread.run_sync(functools.partial(guard, core.rehearse, progress=report, **kwargs))
+    return await _cancellable(functools.partial(guard, core.rehearse, progress=report, **kwargs))
 
 
 # -- resources ---------------------------------------------------------------------------------------------

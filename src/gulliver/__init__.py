@@ -4,4 +4,4 @@ Test on tiny data before you run on giant data: estimate the cost,
 rehearse on 1% -> 10%, predict 100%, and only go full scale within budget.
 """
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"

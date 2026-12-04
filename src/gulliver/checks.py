@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
+from . import anomaly as anomaly_mod
 from .core import UsageError
 from .engines.base import Engine
 from .incremental import parse_period
@@ -43,12 +44,13 @@ class CheckConfig:
     connection: str | None = None
     where: str | None = None
     samples: int = 0
+    anomaly: anomaly_mod.AnomalyConfig = anomaly_mod.AnomalyConfig()
 
 
 KNOWN_CHECK_KEYS = frozenset({
     "target", "connection", "where", "unique", "not_null", "accepted",
     "range", "ranges", "fresh", "max_null", "min_rows", "max_change_pct", "samples",
-})
+}) | anomaly_mod.CONFIG_KEYS
 
 
 def _parse_bound(name: str, column: str, val: Any) -> float | None:
@@ -284,12 +286,17 @@ def parse_check_config(name: str, data: dict[str, Any]) -> CheckConfig:
         min_rows=min_rows,
         max_change_pct=max_change_pct,
     )
-    if spec.is_empty():
+    try:
+        anomaly_config = anomaly_mod.parse_config(name, data)
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
+    if spec.is_empty() and not anomaly_config.enabled:
         raise ConfigError(
             f"[checks.{name}] has no checks configured; give at least one check "
-            "(unique, not_null, accepted, range, fresh, max_null, min_rows, max_change_pct)"
+            "(unique, not_null, accepted, range, fresh, max_null, min_rows, max_change_pct, anomaly)"
         )
     return CheckConfig(
+        anomaly=anomaly_config,
         name=name,
         target=target,
         spec=spec,

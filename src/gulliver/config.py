@@ -34,7 +34,8 @@ class ConfigError(ValueError):
 
 # top-level keys of gulliver.toml; [lint] is read in lint_files.py and [review] in review.py
 KNOWN_TOP_LEVEL = frozenset(
-    {"connections", "default_connection", "budget", "approval", "state_dir", "lint", "review", "checks"}
+    {"connections", "default_connection", "budget", "approval", "state_dir", "lint", "review", "checks", "policy",
+     "queries"}
 )
 
 
@@ -168,6 +169,7 @@ class Settings:
     state_dir: Path
     approval_channel: str = "cli"   # [approval] channel: "cli" (default) or "elicitation" (MCP client asks the human)
     checks: dict[str, CheckConfig] = field(default_factory=dict)
+    queries: dict[str, Any] = field(default_factory=dict)   # [queries.<name>]: named, parameterized queries (queries.py)
 
     def connection(self, name: str | None = None) -> Connection:
         key = name or self.default_connection
@@ -230,7 +232,27 @@ def _resolve_explicit_config(raw: str | os.PathLike[str]) -> Path:
     return path
 
 
+_LOADED_CONFIG_FILES: set[str] = set()
+
+
+def loaded_config_files() -> set[str]:
+    """Real paths (case-normalised) of every config file this process has used, plus GULLIVER_CONFIG. The
+    read-only gate refuses SQL that reads them: they hold DSNs and passwords."""
+    out = set(_LOADED_CONFIG_FILES)
+    env_config = os.environ.get("GULLIVER_CONFIG")
+    if env_config:
+        out.add(os.path.normcase(os.path.realpath(env_config)))
+    return out
+
+
 def find_config_file(explicit: str | os.PathLike[str] | None = None) -> Path | None:
+    path = _find_config_file(explicit)
+    if path is not None:
+        _LOADED_CONFIG_FILES.add(os.path.normcase(os.path.realpath(path)))
+    return path
+
+
+def _find_config_file(explicit: str | os.PathLike[str] | None = None) -> Path | None:
     if explicit:
         return _resolve_explicit_config(explicit)
     env_config = os.environ.get("GULLIVER_CONFIG")
@@ -307,6 +329,37 @@ def load_settings(
     if not default:
         default = next(iter(connections))
 
+    # [policy] at the top level: custom value patterns and a column deny list for every connection.
+    global_policy = table_section(data, "policy")
+    if global_policy:
+        from . import custom_patterns
+        from .guard import ACTIONS as guard_actions
+
+        unknown_policy = set(global_policy) - {"patterns", "deny_columns"}
+        if unknown_policy:
+            raise ConfigError(f"Unknown keys in [policy]: {', '.join(sorted(unknown_policy))}. Known: deny_columns, "
+                              "patterns. The other policy settings belong to a connection: "
+                              "[connections.<name>.policy].")
+        try:
+            custom_patterns.parse_patterns(global_policy.get("patterns"), "policy", guard_actions)
+            custom_patterns.parse_deny_columns(global_policy.get("deny_columns"), "policy")
+        except custom_patterns.PatternError as exc:
+            raise ConfigError(str(exc)) from exc
+        connections = {name: replace(conn, params={**conn.params, "policy": custom_patterns.merge_global(
+            conn.params.get("policy"), global_policy)}) for name, conn in connections.items()}
+    for conn in connections.values():   # a slow or broken pattern stops at config load, not at the first query
+        own_policy = conn.params.get("policy")
+        if isinstance(own_policy, dict) and (own_policy.get("patterns") or own_policy.get("deny_columns")):
+            from . import custom_patterns
+            from .guard import ACTIONS as guard_actions
+
+            where = f"connections.{conn.name}.policy"
+            try:
+                custom_patterns.parse_patterns(own_policy.get("patterns"), where, guard_actions)
+                custom_patterns.parse_deny_columns(own_policy.get("deny_columns"), where)
+            except custom_patterns.PatternError as exc:
+                raise ConfigError(str(exc)) from exc
+
     budget_data = table_section(data, "budget")
     for env_key, attr in _ENV_BUDGET.items():
         if os.environ.get(env_key):
@@ -324,8 +377,17 @@ def load_settings(
 
         checks[check_name] = parse_check_config(str(check_name), check_data)
 
+    queries: dict[str, Any] = {}
+    for query_name, query_data in (data.get("queries") or {}).items():
+        if not isinstance(query_data, dict):
+            raise ConfigError(f"[queries.{query_name}] must be a table")
+        from .queries import parse_query_config
+
+        queries[str(query_name)] = parse_query_config(str(query_name), query_data)
+
     return Settings(connections=connections, default_connection=default, budget=budget, state_dir=state_dir,
-                    approval_channel=_approval_channel(table_section(data, "approval")), checks=checks)
+                    approval_channel=_approval_channel(table_section(data, "approval")), checks=checks,
+                    queries=queries)
 
 
 APPROVAL_CHANNELS = ("cli", "elicitation")

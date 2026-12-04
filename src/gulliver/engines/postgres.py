@@ -10,10 +10,8 @@ import json
 import time
 from typing import Any
 
-import sqlglot
-from sqlglot import exp
-
 from ..config import Connection
+from ..identifiers import parse_table_ref
 from .base import HEURISTIC, Engine, EngineError, Estimate, ExecResult, MissingDriver, TableInfo
 
 
@@ -85,33 +83,48 @@ class PostgresEngine(Engine):
         return [self._to_info(r) for r in rows]
 
     def table_info(self, ref: str) -> TableInfo | None:
-        try:
-            node = sqlglot.parse_one(f"SELECT * FROM {ref}", read="postgres").find(exp.Table)
-        except sqlglot.errors.ParseError:
+        parsed = parse_table_ref(ref, "postgres")
+        if parsed is None or parsed.is_function:
             return None
-        if node is None or not isinstance(node.this, exp.Identifier):
-            return None
-        rows = self._run(self._TABLES_SQL + " AND c.relname = %s AND n.nspname = %s LIMIT 1",
-                         [node.name, node.db or "public"])
+        _, schema, name = parsed.parts("lower")   # Postgres folds unquoted names to lower case
+        schema = schema or "public"
+        rows = self._run(self._TABLES_SQL + " AND c.relname = %s AND n.nspname = %s LIMIT 1", [name, schema])
         if not rows:
             return None
         info = self._to_info(rows[0])
         cols = self._run(
             "SELECT column_name, data_type FROM information_schema.columns "
             "WHERE table_schema = %s AND table_name = %s ORDER BY ordinal_position",
-            [node.db or "public", node.name],
+            [schema, name],
         )
         info.columns = [{"name": c, "type": t} for c, t in cols]
         info.name = ref
         return info
 
     # -- estimation ----------------------------------------------------------------
-    def estimate(self, sql: str) -> Estimate:
-        rows = self._run(f"EXPLAIN (FORMAT JSON) {sql}")
+    def plan(self, sql: str, analyze: bool = False, timeout_s: float | None = None) -> Any:
+        """EXPLAIN (FORMAT JSON). analyze=True runs the query: the caller passes the budget gate first."""
+        options = "ANALYZE, BUFFERS, FORMAT JSON" if analyze else "FORMAT JSON"
+        if analyze and timeout_s:
+            self._run(f"SET statement_timeout = {int(timeout_s * 1000)}")
+        try:
+            rows = self._run(f"EXPLAIN ({options}) {sql}")
+        finally:
+            if analyze and timeout_s:
+                try:
+                    self._run("SET statement_timeout = 0")
+                except EngineError:
+                    pass
         plan_doc = rows[0][0] if rows else []
         if isinstance(plan_doc, str):
             plan_doc = json.loads(plan_doc)
-        return estimate_from_plan(plan_doc, self._relation_bytes)
+        return plan_doc
+
+    def estimate_from_plan(self, plan: Any) -> Estimate:
+        return estimate_from_plan(plan, self._relation_bytes)
+
+    def estimate(self, sql: str) -> Estimate:
+        return self.estimate_from_plan(self.plan(sql))
 
     def _relation_bytes(self, schema: str | None, relation: str) -> int | None:
         rows = self._run(

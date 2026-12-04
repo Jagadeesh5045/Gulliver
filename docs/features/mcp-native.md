@@ -10,7 +10,7 @@ load fewer tool schemas.
   auto-approve limit to avoid it, which is the opposite of what the limit is for.
 - Clients that never read AGENTS.md do not know the loop (inspect, preflight, rehearse, run, receipt).
 - Agents call `gulliver_inspect` again and again for the same context.
-- All 16 tool schemas take about 25 KB of the agent's context, even when the task only needs the query loop.
+- All 21 tool schemas take about 48.3 KB of the agent's context, even when the task only needs the query loop.
 - A rehearsal on a slow warehouse looks like a hung call.
 
 ## Approval in the MCP client (elicitation), opt-in
@@ -126,14 +126,16 @@ with a message like `1% sample: 4,021 rows in 0.03s`) when the client asks for p
 
 ```bash
 gulliver-mcp --toolset core                  # status, inspect, lint, fix, preflight, rehearse, run, receipt
-gulliver-mcp --toolset pipeline              # status, inspect, receipt + impact, drift, diff, translate, incremental, check, top, review
+gulliver-mcp --toolset pipeline              # status, inspect, receipt + impact, drift, diff, translate, incremental, check, top, review, migration_lint, test
 gulliver-mcp --toolset core,gulliver_check   # mix sets and tool names
 gulliver mcp --toolset core                  # same through the main CLI
 gulliver tools --format openai --toolset core
 ```
 
-Sizes measured with mcp 2.3.0 (`tools/list` JSON): all 16 tools 25.6 KB, `core` (8 tools) 10.9 KB, `pipeline`
-(11 tools) 17.8 KB. Input schemas only (`gulliver tools`): 19.2 KB, 7.6 KB and 13.6 KB.
+Sizes measured with mcp 2.3.0 (`tools/list` JSON, with the output schemas): all 21 tools 48.3 KB, `core`
+(8 tools) 15.3 KB, `pipeline` (13 tools) 31.4 KB. Input schemas only (`gulliver tools`): 39.9 KB, 12.0 KB and
+26.3 KB. `gulliver_explain`, `gulliver_profile` and `gulliver_query` are in `all` only: add them by name
+(`--toolset core,gulliver_profile`).
 
 ## Typed output
 
@@ -143,6 +145,26 @@ the same object, so clients that only read text see no change. mcp 2.x already s
 open schema before; the typed schema adds about 200 bytes per tool.
 
 `gulliver_run` is marked `destructiveHint: true` when any connection in `gulliver.toml` has `allow_write = true`.
+
+## Strict arguments, `isError` and cancelling
+
+- **Unknown arguments are refused.** Every `inputSchema` has `additionalProperties: false`, and the server checks
+  it too: a call with a misspelled argument (`conection`) returns `status: error` with the valid names in `error`
+  and `valid_arguments`, instead of running without it. Documented arguments work as before.
+- **`isError`.** A result with `status: error` (engine or config problem, bad arguments) is sent with
+  `isError: true` (mcp 2.x). `block`, `fail`, `needs_rehearsal` and `needs_approval` are answers, so they keep
+  `isError: false`. `structuredContent` and the text block are the same as before in both cases.
+- **Cancelling.** When the client sends `notifications/cancelled` for a `gulliver_run`, `gulliver_rehearse`,
+  `gulliver_profile`, `gulliver_query`, `gulliver_explain` or `gulliver_test` call, the server interrupts the
+  DuckDB query instead of letting it finish in the background. Postgres, BigQuery and Snowflake queries still
+  run until their own timeout.
+
+## HTTP off loopback
+
+`gulliver-mcp --http` binds `127.0.0.1`. With any other `--host` it starts only when `GULLIVER_MCP_TOKEN` is set
+(clients send `Authorization: Bearer <token>`; anything else gets 401) or `--allowed-host NAME[:PORT]` is given
+(other `Host` headers get 421), and it prints a warning. The token is read from the environment, not from a
+flag, so it is not visible in the process list.
 
 ## Guarantees
 
@@ -162,8 +184,8 @@ open schema before; the typed schema adds about 200 bytes per tool.
 - Needs mcp >= 2. With mcp 1.x the server falls back to `needs_approval` (the CLI channel), untested there.
 - With the channel on, each `gulliver_run` does one extra dry estimate and runaway check before the run (no
   table data read; the data-version signal reads table metadata); on the 2026-07-28 round trip it is two.
-- Progress is best effort: a ladder that stops early ends before `3 of 3`. Cancelling a rehearsal does not yet stop
-  the engine job.
+- Progress is best effort: a ladder that stops early ends before `3 of 3`. Cancelling a rehearsal stops the
+  engine job on DuckDB only.
 - URL-mode elicitation is not used.
 - On the 2026-07-28 round trip, a client whose form fails aborts the `tools/call` itself (it raises instead of
   answering), so the server never hears of it and there is no `receipt_id`; the agent gets a client error. Call

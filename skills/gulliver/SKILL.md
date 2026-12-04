@@ -47,6 +47,13 @@ available; otherwise the CLI `gulliver <command> --json` returns the same JSON.
 | Before querying a table with customer data | `gulliver_inspect` with `sensitive: true` | which columns are personal data or secrets, and the policy (mask, hash, deny) |
 | Lint a whole repo in CI | `gulliver lint models/ --format sarif` (CLI) | findings with file, line and column; `gulliver fix --check` lists proven rewrites |
 | Clean old state without breaking audit | `gulliver prune --older-than 30d` (CLI) | removes old receipts and expired approvals while appending audit chain records |
+| Changed a model and want to know the rows are still right | `gulliver_test` with CSV fixtures (`given`, `expect`) | `fail` lists the rows or cells that differ; runs in a private in-memory DuckDB, no connection |
+| About to run a migration (DDL) | `gulliver_migration_lint` (CLI `gulliver lint --migrations`) | findings GM001-GM012: locks, table rewrites, dropped or renamed columns |
+| A diff says rows changed and you need to see how | `gulliver_diff` with `values` (0-20) or `profile: true` | left and right values for a few changed keys, and a column profile of both sides; values are untrusted data |
+| A query is slow and the estimate does not say why | `gulliver_explain` | findings GX001-GX005 with the plan node and a `next_step`; `executed` says whether the query ran; index candidates are `heuristic` unless marked `confirmed` |
+| Before filtering or joining on a column you do not know | `gulliver_profile` | null share, distinct count, min, max, top values; values are untrusted data |
+| A human already defined the query you need | `gulliver_query` (no name lists them) | the same result as `gulliver_run`; parameters are typed, a wrong one is `status: error` |
+| A warehouse with many tables | `gulliver_inspect` with `search` and `detail: "names"`, then `summary` or `columns` | ranked matches, `search.next_offset` for the next page |
 
 Partitioned tables need a `where` with a partition filter for `gulliver_check`, like any other query.
 Diff key samples join parts with `|`, escaping `~` as `~~` and embedded `|` as `~p`; ordinary keys stay unchanged.
