@@ -20,10 +20,8 @@ import os
 import time
 from typing import Any
 
-import sqlglot
-from sqlglot import exp
-
 from ..config import Connection
+from ..identifiers import parse_table_ref
 from .base import UPPER_BOUND, Engine, EngineError, Estimate, ExecResult, MissingDriver, TableInfo
 
 
@@ -93,17 +91,15 @@ class SnowflakeEngine(Engine):
         return [self._to_info(r) for r in rows]
 
     def table_info(self, ref: str) -> TableInfo | None:
-        try:
-            node = sqlglot.parse_one(f"SELECT * FROM {ref}", read="snowflake").find(exp.Table)
-        except sqlglot.errors.ParseError:
+        parsed = parse_table_ref(ref, "snowflake")
+        if parsed is None or parsed.is_function:
             return None
-        if node is None or not isinstance(node.this, exp.Identifier):
-            return None
+        _, schema, name = parsed.parts("upper")   # Snowflake folds unquoted names to upper case
         query = self._TABLES_SQL + " AND table_name = %s"
-        params: list[Any] = [node.name.upper()]
-        if node.db:
+        params: list[Any] = [name]
+        if schema:
             query += " AND table_schema = %s"
-            params.append(node.db.upper())
+            params.append(schema)
         rows = self._run(query + " LIMIT 1", params)
         if not rows:
             return None
@@ -173,18 +169,18 @@ class SnowflakeEngine(Engine):
             return None
         parts = []
         for ref in tables:
-            try:
-                node = sqlglot.parse_one(f"SELECT * FROM {ref}", read="snowflake").find(exp.Table)
-            except sqlglot.errors.ParseError:
+            parsed = parse_table_ref(ref, "snowflake")
+            if parsed is None or parsed.is_function:
                 return None
-            if node is None or not isinstance(node.this, exp.Identifier) or node.catalog:
+            catalog, schema, name = parsed.parts("upper")
+            if catalog:
                 return None  # another database's information_schema: not checked here
             query = ("SELECT table_type, last_altered, row_count, bytes FROM information_schema.tables "
                      "WHERE table_name = %s")
-            params: list[Any] = [node.name.upper()]
-            if node.db:
+            params: list[Any] = [name]
+            if schema:
                 query += " AND table_schema = %s"
-                params.append(node.db.upper())
+                params.append(schema)
             try:
                 rows = self._run(query, params)
             except EngineError:

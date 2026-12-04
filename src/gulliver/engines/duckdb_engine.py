@@ -13,6 +13,7 @@ import sqlglot
 from sqlglot import exp
 
 from ..config import ConfigError, Connection
+from ..identifiers import parse_table_ref
 from .base import HEURISTIC, Engine, EngineError, Estimate, ExecResult, TableInfo
 
 TYPE_BYTES = {
@@ -111,15 +112,13 @@ class DuckDBEngine(Engine):
         return out[:limit]
 
     def table_info(self, ref: str) -> TableInfo | None:
-        try:
-            node = sqlglot.parse_one(f"SELECT * FROM {ref}", read="duckdb").find(exp.Table)
-        except sqlglot.errors.ParseError:
+        parsed = parse_table_ref(ref, "duckdb")
+        if parsed is None:
             return None
-        if node is None:
-            return None
-        if not isinstance(node.this, exp.Identifier):
+        node = parsed.node
+        if parsed.is_function:
             return self._file_info(node, ref)
-        name, schema, catalog = node.name, node.db or None, node.catalog or None
+        catalog, schema, name = parsed.parts()
         query = ("SELECT database_name, schema_name, table_name, estimated_size FROM duckdb_tables() "
                  "WHERE lower(table_name) = lower(?)")
         params: list[Any] = [name]
@@ -131,19 +130,32 @@ class DuckDBEngine(Engine):
             params.append(catalog)
         row = self.con.execute(query + " LIMIT 1", params).fetchone()
         if row is None:
-            return None
+            return self._view_info(ref, catalog, schema, name)
         info = self._table_from_row(*row)
         info.name = ref
         return info
 
+    def _view_info(self, ref: str, catalog: str | None, schema: str | None, name: str) -> TableInfo | None:
+        query = ("SELECT database_name, schema_name, view_name FROM duckdb_views() "
+                 "WHERE NOT internal AND lower(view_name) = lower(?)")
+        params: list[Any] = [name]
+        if schema:
+            query += " AND lower(schema_name) = lower(?)"
+            params.append(schema)
+        if catalog:
+            query += " AND lower(database_name) = lower(?)"
+            params.append(catalog)
+        row = self.con.execute(query + " LIMIT 1", params).fetchone()
+        if row is None:
+            return None
+        return TableInfo(name=ref, kind="view", columns=self._columns(*row), notes=["views have no stored size"])
+
     def view_sources(self, ref: str) -> list[str] | None:
         """The tables a view reads (from its definition), or None when ref is not a view."""
-        try:
-            node = sqlglot.parse_one(f"SELECT * FROM {ref}", read="duckdb").find(exp.Table)
-        except sqlglot.errors.ParseError:
+        parsed = parse_table_ref(ref, "duckdb")
+        if parsed is None or parsed.is_function:
             return None
-        if node is None or not isinstance(node.this, exp.Identifier):
-            return None
+        node = parsed.node
         query = "SELECT sql FROM duckdb_views() WHERE NOT internal AND lower(view_name) = lower(?)"
         params: list[Any] = [node.name]
         if node.db:

@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from . import checks as checks_mod
-from . import diffing, guard, lineage, runaway
+from . import diffing, guard, identifiers, lineage, runaway
 from . import incremental as incr
 from .config import ConfigError, Connection, Settings
 from .core import UsageError, _engine, _error, _fmt_bytes, _fmt_usd, _gate, _store, _table_infos
@@ -276,8 +276,13 @@ def diff(settings: Settings, left_sql: str, right_sql: str, key: list[str], conn
     if not key:
         return _error("Give the key column(s) that identify a row, e.g. key=['order_id'].",
                       "Pass the column(s) that identify a row, for example --key order_id.")
-    left_sql = _as_query(left_sql.strip().rstrip(";"))
-    right_sql = _as_query(right_sql.strip().rstrip(";"))
+    try:
+        left_dialect = dialect_for(settings.connection(connection).engine)
+        right_dialect = dialect_for(settings.connection(right_connection or connection).engine)
+    except ConfigError as exc:
+        return _error(str(exc))
+    left_sql = _as_query(left_sql.strip().rstrip(";"), left_dialect)
+    right_sql = _as_query(right_sql.strip().rstrip(";"), right_dialect)
     store = _store(settings)
     result: dict[str, Any] = {"action": "diff", "key": key}
     try:
@@ -401,10 +406,17 @@ def diff(settings: Settings, left_sql: str, right_sql: str, key: list[str], conn
     return result
 
 
-def _as_query(text: str) -> str:
-    """A bare table name becomes SELECT * FROM it."""
+def _simple_name(text: str) -> bool:
+    return bool(text) and all(ch.isalnum() or ch in "._`\"[]-" for ch in text)
+
+
+def _as_query(text: str, dialect: str = "duckdb") -> str:
+    """A table name becomes SELECT * FROM it, quoted where the name needs it (`my table`, `"order"`)."""
     stripped = text.strip()
-    if stripped and all(ch.isalnum() or ch in "._`\"[]-" for ch in stripped):
+    table = identifiers.table_sql(stripped, dialect)
+    if table is not None:
+        return f"SELECT * FROM {table}"
+    if _simple_name(stripped):
         return f"SELECT * FROM {stripped}"
     return stripped
 
@@ -649,19 +661,25 @@ def check(settings: Settings, target: str, connection: str | None = None, where:
     spec = checks_mod.merge_specs(base_spec, cli_spec) if base_spec is not None else cli_spec
     store = _store(settings)
     source = target.strip().rstrip(";")
-    if not all(ch.isalnum() or ch in "._`\"[]-" for ch in source):
-        source = f"({_as_query(source)}) AS gv_src"
     try:
-        conn_name = settings.connection(connection).name
+        check_conn = settings.connection(connection)
     except ConfigError as exc:
         return _error(str(exc))
-    history_key = sql_fingerprint(f"{conn_name}|{source}|{where or ''}")
+    conn_name = check_conn.name
+    # the history key keeps the spelling it always had, so earlier row counts are still found
+    history_source = source if _simple_name(source) else f"({source}) AS gv_src"
+    table = identifiers.table_sql(source, dialect_for(check_conn.engine))
+    if table is not None:
+        source = table
+    elif not _simple_name(source):
+        source = f"({source}) AS gv_src"
+    history_key = sql_fingerprint(f"{conn_name}|{history_source}|{where or ''}")
     history_path = store.root / "checks" / f"{history_key}.json"
     read_path = history_path
     if connection is None and not history_path.is_file():
         # A history written before the key used the resolved name spells the
         # omitted connection as None; keep reading it and migrate on this run.
-        legacy_key = sql_fingerprint(f"None|{source}|{where or ''}")
+        legacy_key = sql_fingerprint(f"None|{history_source}|{where or ''}")
         legacy_path = store.root / "checks" / f"{legacy_key}.json"
         if legacy_path.is_file():
             read_path = legacy_path
