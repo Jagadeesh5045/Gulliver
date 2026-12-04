@@ -223,8 +223,8 @@ ready-made function-calling definitions for the OpenAI or Gemini APIs.
 
 ### More of MCP than tools
 
-All 16 tool schemas take about 25.6 KB of the agent's context. `gulliver-mcp --toolset core` loads only the
-8 query tools (about 10.9 KB); `--toolset pipeline` loads the pipeline tools; a comma list mixes sets and tool
+All 18 tool schemas take about 36.1 KB of the agent's context. `gulliver-mcp --toolset core` loads only the
+8 query tools (about 13.3 KB); `--toolset pipeline` loads the pipeline tools; a comma list mixes sets and tool
 names. The server also offers resources (`gulliver://rules`, `gulliver://status`, table metadata, receipts),
 prompts (`safe-query-loop`, `refactor-and-prove`, `make-incremental`), progress during a rehearsal, and a typed
 `outputSchema` on every tool.
@@ -255,7 +255,7 @@ measured in this repository. Open an issue if something here is wrong or out of 
 | Index tuning, health checks | – | – | ✓ | Postgres observability tools | opt-in health check | – | – |
 | Lineage, data diff, drift, incremental, quality checks | ✓ | – | – | – | – | – | lineage and many more tools |
 | Engines | DuckDB, Postgres (tested in CI); BigQuery, Snowflake (beta, tested with fakes) | BigQuery, Snowflake, Databricks | Postgres | many | Postgres, MySQL, MariaDB, SQL Server, Oracle, SQLite | Supabase Postgres | about 10 warehouses |
-| Tool schema in the agent's context | 16 tools, 25.6 KB; `--toolset core` 10.9 KB | 4 tools | 9 tools | ≈19k tokens for 28 tools (measured by DBHub) | ≈1.4k tokens (its own claim) | ≈19k tokens (measured by DBHub) | 100+ tools |
+| Tool schema in the agent's context | 18 tools, 36.1 KB; `--toolset core` 13.3 KB | 4 tools | 9 tools | ≈19k tokens for 28 tools (measured by DBHub) | ≈1.4k tokens (its own claim) | ≈19k tokens (measured by DBHub) | 100+ tools |
 | Open source | ✓ MIT | ✓ MIT | ✓ MIT | ✓ | ✓ | ✓ | ✓ MIT |
 
 **SQL in CI and on pull requests**
@@ -460,7 +460,13 @@ Changing raw.events.amount affects 4 model(s):
 
 Plain `*.sql` files and dbt models (`{{ ref() }}`, `{{ source() }}`, `{{ config() }}`, `{% if %}`) both work.
 Columns used only in filters or joins are reported too, and `SELECT *` models are flagged because their shape
-follows the source. `gulliver lineage --models models/` prints the whole graph.
+follows the source. A column used only as a `USING (...)` or `NATURAL JOIN` key counts as used.
+`gulliver lineage --models models/` prints the whole graph, and `--format openlineage|mermaid` exports it as
+OpenLineage events or a Mermaid diagram
+([docs/features/lineage-export.md](https://github.com/laaielichter/Gulliver/blob/main/docs/features/lineage-export.md)).
+
+With a dbt manifest that defines `exposures`, `impact` also names the dashboards and applications the change
+reaches and their owners ([docs/features/dbt-project-rules.md](https://github.com/laaielichter/Gulliver/blob/main/docs/features/dbt-project-rules.md)).
 
 ### Drift: schema changes since last time
 
@@ -584,6 +590,23 @@ receipts contain the guarded values. Composite-key serialization collisions rema
 gulliver check events --unique user_id --accepted "event_type=view|click" --samples 5
 ```
 
+`--anomaly` (or `anomaly = true` in the `[checks.<name>]` table) also compares the row count, the NULL rates and
+the freshness of this run with the check's own last runs, kept in `.gulliver/checks/`: a value outside a
+median/MAD band fails as `anomaly_volume`, `anomaly_null_rate` or `anomaly_freshness`. No warehouse table is
+written and no extra query runs. Details:
+[docs/features/anomaly-checks.md](https://github.com/laaielichter/Gulliver/blob/main/docs/features/anomaly-checks.md).
+
+### Test: unit-test a model on fixture rows
+
+```bash
+gulliver test models/daily.sql --given events.csv --expect expected.csv --key user_id
+gulliver test models/daily.sql --generate fixtures/      # edge-case fixtures to start from
+```
+
+The model runs on your CSV rows in a private in-memory DuckDB (no connection, no cost) and the result is
+compared row by row with the expected rows; a difference is `status: fail` (exit 4) with the rows or cells that
+differ. Details: [docs/features/model-tests.md](https://github.com/laaielichter/Gulliver/blob/main/docs/features/model-tests.md).
+
 ### Top: the most expensive repeated queries
 
 ```bash
@@ -701,6 +724,11 @@ sensitive, and lint rule GV014 flags them without a database. This is a mitigati
 product: the injection scan uses patterns, so the agent must still treat rows as data. Details:
 [docs/features/guard.md](https://github.com/laaielichter/Gulliver/blob/main/docs/features/guard.md).
 
+Your own formats go in `gulliver.toml`: `[policy.patterns.<name>]` adds a value pattern (an employee number, an
+internal token) and `[policy] deny_columns` lists columns that are never returned. A slow regular expression is
+refused when the config is loaded. Details:
+[docs/features/custom-patterns.md](https://github.com/laaielichter/Gulliver/blob/main/docs/features/custom-patterns.md).
+
 ### Runaway guard: loops, per-agent and per-session budgets
 
 | Guard | Default | When it trips |
@@ -755,6 +783,18 @@ Tokenizer failures use an explicitly labeled end-of-input fallback. See the
 
 For a copyable setup with two models, see the [dbt-style CI example](examples/dbt-ci/).
 
+### Lint migrations
+
+```bash
+gulliver lint migrations/                        # migration files get the GM rules by themselves (capped at warn)
+gulliver lint db/ --migrations --dialect postgres --metadata -c prod    # full severity, ranked by table size
+```
+
+DDL was "not a read, skipped". The migration rules GM001-GM012 flag a NOT NULL column without a default, an
+index built without `CONCURRENTLY`, dropped or renamed columns and tables, type changes, missing `IF EXISTS`
+and long transactions. Details:
+[docs/features/migrations.md](https://github.com/laaielichter/Gulliver/blob/main/docs/features/migrations.md).
+
 ### `gulliver review` and the GitHub Action
 
 ```bash
@@ -787,6 +827,11 @@ jobs:
 The action posts one PR comment and updates it on every push, writes the job summary, and fails the job on
 `block`. Classification is static, so a new LEFT JOIN on a unique key is still called breaking; prove it with
 `gulliver diff`. Details: [docs/features/review.md](https://github.com/laaielichter/Gulliver/blob/main/docs/features/review.md).
+
+With the branch's dbt manifest (`--manifest target/manifest.json`, or `--manifest-head`) the review also checks
+the changed models against the dbt project rules GP001-GP004 (tests on the model and its key, descriptions) and
+lists the dbt exposures the change reaches, with their owners, in the PR comment. Details:
+[docs/features/dbt-project-rules.md](https://github.com/laaielichter/Gulliver/blob/main/docs/features/dbt-project-rules.md).
 
 ## Scale lint rules
 
@@ -828,6 +873,14 @@ The read-only gate uses its own codes. A `GS` finding is always a `block` with t
 | GS003 | dynamic-sql | functions that run SQL text the parser never sees |
 | GS004 | file-access | file and URL readers outside the allowed folders, hidden files, environment variables |
 
+Two more rule families have their own ids and are not part of the query lint above (`gulliver rules --family
+migration|dbt`):
+
+| Family | Rules | Where they run |
+|---|---|---|
+| Migration (DDL) | GM001-GM012 | `gulliver lint --migrations`, files that look like migrations, `gulliver_migration_lint` |
+| dbt project | GP001-GP004 | `gulliver review` with a dbt manifest, on changed models |
+
 ## CLI reference
 
 ```
@@ -837,7 +890,10 @@ gulliver lint SQL [--dialect D]       scale lint of one query
 gulliver lint PATH... [--format text|json|sarif|github|gitlab|junit|markdown] [--fail-on error|warn|info|never]
                       [--exclude GLOB] [--warn-unused-ignores] [--metadata] [-o PATH]   files and folders (CI)
                       [--baseline FILE] [--write-baseline [FILE]]   report only findings not in the baseline
-gulliver rules [--format text|markdown|json]   every lint rule: id, name, severity, autofix
+gulliver lint --migrations SQL | PATH...   also the migration rules GM001-GM012 (DDL); [lint] migrations = "on"
+gulliver rules [--format text|markdown|json] [--family scale|migration|dbt|all]   every lint rule: id, name, severity, autofix
+gulliver test MODEL.sql --given [TABLE=]FILE.csv --expect FILE.csv [--key K] [--dialect D]   unit-test a model on fixture rows
+gulliver test MODEL.sql --generate DIR [--seed 0]   write edge-case fixtures and expected.csv
 gulliver fix SQL [--dialect D] [--mode safe|all] [--limit N] [-o PATH]   rewrite SQL, say what changes; limit >= 1 in all mode, ignored in safe mode
 gulliver fix SQL --verify [--cases 200] [--seed 0] [--timezone TZ]      test every rewrite on generated data
 gulliver fix --check | --write PATH...                                  same-rows rewrites in files (CI)
@@ -848,16 +904,16 @@ gulliver receipt [ID|latest] [--format markdown|json] [-o PATH]
 gulliver receipt --list [--limit 20] [--status S] [--action A] [--connection C] [--json]
 gulliver approve ID [--note TEXT]     (human only)
 gulliver demo [PATH] [--events N] [--overwrite] create a demo DuckDB database
-gulliver lineage --models DIR | --manifest FILE
+gulliver lineage --models DIR | --manifest FILE [--format openlineage|mermaid] [--namespace NS]
 gulliver impact TABLE[.COLUMN] --models DIR | --manifest FILE
 gulliver snapshot | drift [--models DIR] [--save]
 gulliver diff --left SQL --right SQL --key k1,k2 [--right-connection NAME] [--columns a,b]
 gulliver translate SQL --to D [--from D] [--check] [-o PATH]
 gulliver incremental SQL [--time-column C] [--unique-key K] [--period 1d] [--lookback 1] [--no-savings]   lookback must be at least 0
-gulliver check TARGET [--where W] [--unique K] [--not-null C] [--max-null C=PCT] [--accepted C=a|b] [--range C=min:max] [--fresh C=24h] [--relationship C=TABLE.C] [--min-rows N] [--max-change PCT] [--samples 0-20]
+gulliver check TARGET [--where W] [--unique K] [--not-null C] [--max-null C=PCT] [--accepted C=a|b] [--range C=min:max] [--fresh C=24h] [--relationship C=TABLE.C] [--min-rows N] [--max-change PCT] [--samples 0-20] [--anomaly]
 gulliver top [--source auto|receipts|pg_stat_statements|bigquery_jobs|snowflake_history|csv:FILE|jsonl:FILE]
              [--file PATH] [--days 7] [--limit 20] [--analyze 10] [--rank-by auto|cost|runtime|bytes|calls] [-o PATH]
-gulliver review [--models DIR] [--base REF] [--head REF] | [--manifest-base FILE --manifest-head FILE]
+gulliver review [--models DIR] [--base REF] [--head REF] [--manifest FILE] | [--manifest-base FILE --manifest-head FILE]
                 [--rehearse] [--fail-on KINDS] [--max-increase-pct N] [--max-increase-usd N] [--runs-per-day N]
                 [--format markdown|json] [-o PATH]
 gulliver selftest security [--corpus FILE]   the bypass test set and the DuckDB sandbox

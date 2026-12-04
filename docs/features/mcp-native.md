@@ -10,7 +10,7 @@ load fewer tool schemas.
   auto-approve limit to avoid it, which is the opposite of what the limit is for.
 - Clients that never read AGENTS.md do not know the loop (inspect, preflight, rehearse, run, receipt).
 - Agents call `gulliver_inspect` again and again for the same context.
-- All 16 tool schemas take about 25 KB of the agent's context, even when the task only needs the query loop.
+- All 18 tool schemas take about 36 KB of the agent's context, even when the task only needs the query loop.
 - A rehearsal on a slow warehouse looks like a hung call.
 
 ## Approval in the MCP client (elicitation), opt-in
@@ -126,14 +126,14 @@ with a message like `1% sample: 4,021 rows in 0.03s`) when the client asks for p
 
 ```bash
 gulliver-mcp --toolset core                  # status, inspect, lint, fix, preflight, rehearse, run, receipt
-gulliver-mcp --toolset pipeline              # status, inspect, receipt + impact, drift, diff, translate, incremental, check, top, review
+gulliver-mcp --toolset pipeline              # status, inspect, receipt + impact, drift, diff, translate, incremental, check, top, review, migration_lint, test
 gulliver-mcp --toolset core,gulliver_check   # mix sets and tool names
 gulliver mcp --toolset core                  # same through the main CLI
 gulliver tools --format openai --toolset core
 ```
 
-Sizes measured with mcp 2.3.0 (`tools/list` JSON): all 16 tools 25.6 KB, `core` (8 tools) 10.9 KB, `pipeline`
-(11 tools) 17.8 KB. Input schemas only (`gulliver tools`): 19.2 KB, 7.6 KB and 13.6 KB.
+Sizes measured with mcp 2.3.0 (`tools/list` JSON, compact): all 18 tools 36.1 KB, `core` (8 tools) 13.3 KB,
+`pipeline` (13 tools) 26.8 KB. Name, description and input schema only: 29.7 KB, 10.3 KB and 22.2 KB.
 
 ## Typed output
 
