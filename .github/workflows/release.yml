@@ -1,19 +1,63 @@
-# Publishes to PyPI when a version tag (v0.4.0) is pushed or a GitHub release is published.
+# Releases a version: the GitHub release with its tag, PyPI, and the npm launcher.
+# It runs when main reaches a version that has no release yet (a merge that raises the version),
+# when a version tag (v0.4.0) is pushed, when a GitHub release is published, or by hand.
 # One-time setup on pypi.org: add a "trusted publisher" for project gulliver-mcp,
 # owner laaielichter, repository gulliver, workflow release.yml, environment pypi.
+# One-time setup on npmjs.com for the launcher: package gulliver-mcp, Settings, Trusted Publisher,
+# GitHub Actions, user laaielichter, repository Gulliver (exactly this spelling), workflow release.yml,
+# environment pypi.
 name: release
 
 on:
   push:
+    branches: [main]
     tags: ["v*"]
   release:
     types: [published]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      go: ${{ steps.v.outputs.go }}
+      version: ${{ steps.v.outputs.version }}
+      released: ${{ steps.v.outputs.released }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Which version, and is it out already
+        id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' src/gulliver/__init__.py)
+          test -n "${version}" || { echo "no version found in src/gulliver/__init__.py"; exit 1; }
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          if gh release view "v${version}" >/dev/null 2>&1; then released=true; else released=false; fi
+          echo "released=${released}" >> "$GITHUB_OUTPUT"
+          on_pypi=$(curl -fsS -o /dev/null -w '%{http_code}' "https://pypi.org/pypi/gulliver-mcp/${version}/json" || true)
+          on_npm=$(curl -fsS -o /dev/null -w '%{http_code}' "https://registry.npmjs.org/gulliver-mcp/${version}" || true)
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            test "v${version}" = "${GITHUB_REF_NAME}" || { echo "tag ${GITHUB_REF_NAME} != v${version}"; exit 1; }
+            echo "go=true" >> "$GITHUB_OUTPUT"
+          elif [ "${released}" = "true" ] && [ "${on_pypi}" = "200" ] && [ "${on_npm}" = "200" ]; then
+            echo "v${version} is released, on PyPI and on npm"
+            echo "go=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "go=true" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
+    needs: gate
+    if: needs.gate.outputs.go == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -27,10 +71,6 @@ jobs:
         run: |
           python -m pip install -e ".[dev]" build
           python -m pytest -q
-      - name: Check the tag matches the version
-        run: |
-          version=$(python -c "import gulliver; print(gulliver.__version__)")
-          test "v${version}" = "${GITHUB_REF_NAME}" || { echo "tag ${GITHUB_REF_NAME} != v${version}"; exit 1; }
       - name: Build
         run: python -m build
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -38,8 +78,29 @@ jobs:
           name: dist
           path: dist/
 
+  github-release:
+    needs: [gate, build]
+    if: needs.gate.outputs.released == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Create the tag and the GitHub release from the CHANGELOG section
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.gate.outputs.version }}
+        run: |
+          awk -v v="${VERSION}" '/^## /{ printing = ($2 == v); next } printing' CHANGELOG.md > notes.md
+          test -s notes.md || { echo "No CHANGELOG section for ${VERSION}"; exit 1; }
+          printf '\nInstall: `uvx gulliver-mcp==%s` or `pip install gulliver-mcp==%s`\n' "${VERSION}" "${VERSION}" >> notes.md
+          gh release create "v${VERSION}" --title "v${VERSION}" --notes-file notes.md --target "${GITHUB_SHA}"
+
   publish:
-    needs: build
+    needs: [gate, build]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: pypi
@@ -53,3 +114,30 @@ jobs:
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           skip-existing: true  # a tag push and a later release for the same tag must not fail
+
+  npm:
+    # The npm package is a small launcher for the PyPI package, so it goes out after it.
+    needs: [gate, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Publish the launcher to npm (trusted publishing; a warning when it is not set up)
+        working-directory: npm
+        env:
+          VERSION: ${{ needs.gate.outputs.version }}
+        run: |
+          if [ "$(npm view "gulliver-mcp@${VERSION}" version 2>/dev/null)" = "${VERSION}" ]; then
+            echo "gulliver-mcp@${VERSION} is already on npm"
+            exit 0
+          fi
+          npm install -g npm@11
+          if ! npm publish --provenance --access public; then
+            echo "::warning::npm refused the publish. On npmjs.com: package gulliver-mcp, Settings, Trusted Publisher, GitHub Actions, user laaielichter, repository Gulliver (exactly this spelling), workflow release.yml, environment pypi. Then run this workflow by hand."
+          fi

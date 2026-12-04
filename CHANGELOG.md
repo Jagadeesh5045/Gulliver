@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 - 2026-12-04
 
 ### Fixed
 - `top --file` with an export that is not UTF-8 (for example Excel "CSV (Windows-1252)" or Latin-1) gives `status: error` with `<file> is not UTF-8 text (byte 0xe9 at position 22)` and a `next_step` to save it as "CSV UTF-8", instead of a raw codec error with "Check the arguments."; a UTF-8 file with a byte order mark works as before. Thanks to @Beehtrix! (#263, #264)
