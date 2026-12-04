@@ -27,6 +27,7 @@ import csv
 import hashlib
 import io
 import json
+import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -417,8 +418,31 @@ def _born(kind: str, path: Path) -> datetime | None:
     return max(times) if times else None
 
 
+_HEAD_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def _normalize_head(head: str) -> str | None:
+    """The head as a lowercase 64-character hash, or None when what was typed is not a head at all."""
+    candidate = head.strip().lower()
+    return candidate if _HEAD_RE.fullmatch(candidate) else None
+
+
 def audit_verify(settings: Settings, head: str | None = None) -> dict[str, Any]:
     """Recompute the hash chains and compare every receipt and approval with the hash written for it."""
+    if head is not None:
+        kept = _normalize_head(head)
+        if kept is None:
+            shown = head.strip()
+            shown = shown if len(shown) <= 80 else shown[:80] + "..."
+            return {
+                "status": "error",
+                "error": (f"--head must be the 64-character hash that audit verify printed, got {shown!r} "
+                          f"({len(head.strip())} characters)"),
+                "next_step": ("Copy a full head from `gulliver audit verify --json` (`ledger.head` or "
+                              "`receipts.head`) and pass it as --head. A value that is not a hash is not "
+                              "evidence of tampering."),
+            }
+        head = kept
     store = Store(settings.state_dir)
     ledger = audit.verify_chain(store.ledger_path)
     trail_path = store.root / "audit.jsonl"
@@ -501,7 +525,7 @@ def audit_verify(settings: Settings, head: str | None = None) -> dict[str, Any]:
             problems.append(f"{len(late)} {chain['file']} line(s) have no hash although they are newer than the "
                             "chain (the hashes were stripped?)")
             chain["legacy"] -= len(late)
-    if head and head not in ledger["hashes"] and head not in trail["hashes"]:
+    if head is not None and head not in ledger["hashes"] and head not in trail["hashes"]:
         problems.append(f"the head {head[:16]}... you kept is no longer in either chain: entries up to it were "
                         "changed or removed")
     warnings = []

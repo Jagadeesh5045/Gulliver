@@ -429,6 +429,58 @@ def test_audit_verify_intact(settings):
     assert runaway.audit_verify(settings, head=res["ledger"]["head"])["status"] == "ok"
 
 
+def test_audit_verify_head_accepts_upper_case_and_padding(settings):
+    _some_history(settings)
+    res = runaway.audit_verify(settings)
+    for head in (res["ledger"]["head"], res["receipts"]["head"]):
+        for variant in (head.upper(), f"  {head}", f"{head}\n", f" \t{head.upper()}  "):
+            out = runaway.audit_verify(settings, head=variant)
+            assert out["status"] == "ok", (variant, out)
+            assert out["problems"] == []
+
+
+@pytest.mark.parametrize("bad", ["xyz", "g" * 64, "a" * 63, "a" * 65, "", "   ", "ab cd " * 10])
+def test_audit_verify_head_that_is_not_a_hash_is_an_error(settings, bad):
+    _some_history(settings)
+    out = runaway.audit_verify(settings, head=bad)
+    assert out["status"] == "error", out
+    assert "--head" in out["error"]
+    assert "64" in out["error"]
+    assert "audit verify --json" in out["next_step"]
+    assert "problems" not in out
+
+
+def test_audit_verify_truncated_real_head_is_an_error(settings):
+    _some_history(settings)
+    real = runaway.audit_verify(settings)["ledger"]["head"]
+    for value in (real[:12], real[:-1], real + "0", f"{real[:32]} {real[32:]}"):
+        assert runaway.audit_verify(settings, head=value)["status"] == "error", value
+
+
+def test_audit_verify_unknown_well_formed_head_still_fails(settings):
+    _some_history(settings)
+    for head in ("a" * 64, ("A" * 64), f" {'a' * 64} "):
+        out = runaway.audit_verify(settings, head=head)
+        assert out["status"] == "fail"
+        assert any("no longer in either chain" in p for p in out["problems"])
+
+
+def test_audit_verify_head_cli_exit_codes(settings, capsys):
+    _some_history(settings)
+    real = runaway.audit_verify(settings)["ledger"]["head"]
+    capsys.readouterr()
+    assert main(["audit", "verify", "--head", real.upper(), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "ok"
+    assert main(["audit", "verify", "--head", "xyz", "--json"]) == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["status"] == "error"
+    assert "'xyz' (3 characters)" in out["error"]
+    assert main(["audit", "verify", "--head", "a" * 64, "--json"]) == 4
+    assert json.loads(capsys.readouterr().out)["status"] == "fail"
+    assert main(["audit", "verify", "--head", "xyz"]) == 1
+    assert "xyz" in capsys.readouterr().out
+
+
 def test_audit_detects_an_edited_receipt(settings, capsys):
     _some_history(settings)
     rid = core.get_receipt(settings, "latest", fmt="json")["receipt"]["receipt_id"]

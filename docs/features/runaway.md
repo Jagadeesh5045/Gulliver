@@ -137,6 +137,10 @@ $ gulliver audit verify
 $ gulliver audit verify --head 9343ac02...     # later: prove nothing up to that point changed
 ```
 
+`--head` takes the full 64-character hash; surrounding spaces and upper case are ignored. A value that is not a
+64-character hex hash (truncated, mistyped) is `status: error` with exit code 1, not a tamper report. Only a
+well-formed hash that is in neither chain is `status: fail` (exit code 4).
+
 It reports an edited, removed, reordered or inserted ledger line, and a receipt or approval file that changed
 or disappeared after Gulliver wrote it (`status: fail`, exit code 4). A receipt or approval file with no audit
 entry that is dated after the chain started (written by hand, or `audit.jsonl` was deleted), and a line without
