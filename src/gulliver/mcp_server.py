@@ -557,6 +557,10 @@ def main(argv: list[str] | None = None) -> None:
                         help="Tools to expose: all (default), core (the 8 query tools), pipeline, or a comma list "
                              "of those and tool names. Fewer tools = a smaller schema in the agent's context.")
     parser.add_argument("--version", action="version", version=f"gulliver-mcp {__version__}")
+    parser.add_argument("--allowed-host", action="append", default=[], metavar="NAME[:PORT]",
+                        help="With --http: only serve requests whose Host header is this name (repeatable). "
+                             "A --host other than loopback needs this or the GULLIVER_MCP_TOKEN environment "
+                             "variable (clients then send 'Authorization: Bearer <token>').")
     args = parser.parse_args(argv)
     if not 0 <= args.port <= 65535:
         print("gulliver-mcp: port must be 0-65535", file=sys.stderr)
@@ -575,6 +579,20 @@ def main(argv: list[str] | None = None) -> None:
         raise SystemExit(2) from exc
     if not args.http:
         server.run("stdio")
+        return
+    from . import mcp_http
+
+    try:
+        allowed_hosts = mcp_http.normalize_hosts(args.allowed_host)
+        token = mcp_http.token_from_env()
+        warnings = mcp_http.check_access(args.host, token, allowed_hosts)
+    except mcp_http.HttpAccessError as exc:
+        print(f"gulliver-mcp: {exc}", file=sys.stderr)
+        raise SystemExit(2) from exc
+    for warning in warnings:
+        print(f"gulliver-mcp: {warning}", file=sys.stderr)
+    if token is not None or allowed_hosts:
+        mcp_http.serve(server, args.host, args.port, token, allowed_hosts)
         return
     import inspect
 

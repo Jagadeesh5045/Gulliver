@@ -21,7 +21,8 @@ EXIT = {"ok": 0, "warn": 0, "skipped": 0, "error": 1, "block": 2, "needs_rehears
 
 def _read_sql(args: argparse.Namespace) -> str:
     if getattr(args, "file", None):
-        return Path(args.file).read_text(encoding="utf-8")
+        # utf-8-sig: editors on Windows save .sql files with a byte order mark
+        return Path(args.file).read_text(encoding="utf-8-sig")
     if args.sql == "-" or (args.sql is None and not sys.stdin.isatty()):
         return sys.stdin.read()
     if not args.sql:
@@ -413,6 +414,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--host", default="127.0.0.1", help="HTTP host to bind when using --http (default: 127.0.0.1)")
     p.add_argument("--port", type=int, default=8765, help="HTTP port to bind when using --http (default: 8765)")
     p.add_argument("--toolset", default="all", help="all, core, pipeline, or a comma list of those and tool names")
+    p.add_argument("--allowed-host", action="append", default=[], metavar="NAME[:PORT]",
+                   help="With --http: only serve requests whose Host header is this name (repeatable). A --host "
+                        "other than loopback needs this or the GULLIVER_MCP_TOKEN environment variable")
     return parser
 
 
@@ -699,6 +703,10 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
         return _emit({"status": "error", "error": str(exc), "next_step": "Fix gulliver.toml or the flags."}, args.json)
     except ValueError as exc:
         return _emit({"status": "error", "error": str(exc), "next_step": "Check the arguments."}, args.json)
+    except RecursionError:
+        from .sqlsafety import TOO_DEEP
+
+        return _emit({"status": "error", "error": TOO_DEEP, "next_step": "Flatten the SQL and try again."}, args.json)
     except KeyboardInterrupt:
         return 130
 
