@@ -34,7 +34,7 @@ class ConfigError(ValueError):
 
 # top-level keys of gulliver.toml; [lint] is read in lint_files.py and [review] in review.py
 KNOWN_TOP_LEVEL = frozenset(
-    {"connections", "default_connection", "budget", "approval", "state_dir", "lint", "review", "checks"}
+    {"connections", "default_connection", "budget", "approval", "state_dir", "lint", "review", "checks", "policy"}
 )
 
 
@@ -306,6 +306,37 @@ def load_settings(
         raise ConfigError(f"default_connection '{default}' is not a connection. Known connections: {known}")
     if not default:
         default = next(iter(connections))
+
+    # [policy] at the top level: custom value patterns and a column deny list for every connection.
+    global_policy = table_section(data, "policy")
+    if global_policy:
+        from . import custom_patterns
+        from .guard import ACTIONS as guard_actions
+
+        unknown_policy = set(global_policy) - {"patterns", "deny_columns"}
+        if unknown_policy:
+            raise ConfigError(f"Unknown keys in [policy]: {', '.join(sorted(unknown_policy))}. Known: deny_columns, "
+                              "patterns. The other policy settings belong to a connection: "
+                              "[connections.<name>.policy].")
+        try:
+            custom_patterns.parse_patterns(global_policy.get("patterns"), "policy", guard_actions)
+            custom_patterns.parse_deny_columns(global_policy.get("deny_columns"), "policy")
+        except custom_patterns.PatternError as exc:
+            raise ConfigError(str(exc)) from exc
+        connections = {name: replace(conn, params={**conn.params, "policy": custom_patterns.merge_global(
+            conn.params.get("policy"), global_policy)}) for name, conn in connections.items()}
+    for conn in connections.values():   # a slow or broken pattern stops at config load, not at the first query
+        own_policy = conn.params.get("policy")
+        if isinstance(own_policy, dict) and (own_policy.get("patterns") or own_policy.get("deny_columns")):
+            from . import custom_patterns
+            from .guard import ACTIONS as guard_actions
+
+            where = f"connections.{conn.name}.policy"
+            try:
+                custom_patterns.parse_patterns(own_policy.get("patterns"), where, guard_actions)
+                custom_patterns.parse_deny_columns(own_policy.get("deny_columns"), where)
+            except custom_patterns.PatternError as exc:
+                raise ConfigError(str(exc)) from exc
 
     budget_data = table_section(data, "budget")
     for env_key, attr in _ENV_BUDGET.items():
