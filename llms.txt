@@ -1,6 +1,6 @@
 # Gulliver (llms.txt)
 
-> Dress rehearsal for SQL on big data: preflight cost, rehearse on samples, predict the full run, run inside a budget; a read-only gate (GS001-GS004, DuckDB sandbox), a result guard for personal data and prompt injection, a runaway guard for loops and per-agent budgets; plus impact, drift, data-diff, translate, incremental advice, quality checks, the most expensive repeated queries (top) and a PR gate (review). 16 MCP tools. MCP server `gulliver-mcp`, CLI `gulliver`. Source: https://github.com/laaielichter/gulliver
+> Dress rehearsal for SQL on big data: preflight cost, rehearse on samples, predict the full run, run inside a budget; a read-only gate (GS001-GS004, DuckDB sandbox), a result guard for personal data and prompt injection, a runaway guard for loops and per-agent budgets; plus impact, drift, data-diff, translate, incremental advice, quality checks, the most expensive repeated queries (top) and a PR gate (review). 19 MCP tools. MCP server `gulliver-mcp`, CLI `gulliver`. Source: https://github.com/laaielichter/gulliver
 
 Gulliver checks SQL before it touches big data. Use it whenever you are about to run SQL you wrote against a
 real table (DuckDB, BigQuery, Snowflake or Postgres), especially when you do not know how big the tables are.
@@ -30,6 +30,12 @@ real table (DuckDB, BigQuery, Snowflake or Postgres), especially when you do not
 | `gulliver_inspect` with `sensitive: true` | `gulliver inspect [table] --sensitive [--scan N] --json` | find columns that hold personal data or secrets, and the policy for each (mask, hash, deny) |
 | `gulliver_fix` with `verify: true` | `gulliver fix "SQL" --verify --json` | test each rewrite on generated edge-case data; read `changes[].verified_on_generated_data` and `counterexample`; a `dropped` change is a Gulliver bug |
 | `gulliver_status` (see `caller`) | `gulliver spend --by agent\|day\|table` | see your own spend and limits; humans get spend per agent, day or table |
+| `gulliver_explain` | `gulliver explain "SQL" [--analyze] --json` | read the query plan as findings (GP001-GP005) and get index candidates; `--analyze` executes the query and only runs inside the budget gate |
+| `gulliver_profile` | `gulliver profile table [--where ...] --json` | see what columns hold (nulls, distinct, min/max, top values, histogram) in one budget-checked scan |
+| `gulliver_query` | `gulliver query [NAME -p k=v] --json` | list or run the named, parameterized queries a human defined in `gulliver.toml` |
+| `gulliver_inspect` with `search` | `gulliver inspect --search TEXT --detail names\|summary\|columns [--offset N] --json` | find tables by table or column name; ask for names first, then more detail |
+| `gulliver_diff` with `values` / `profile` | `gulliver diff ... --values 5 --profile` | see left vs right values for a few changed keys (guarded) and a column profile of both sides |
+| `gulliver_top` with `indexes: true` | `gulliver top --indexes --json` | index candidates priced by the share of the workload they could help |
 | (CLI only) | `gulliver lint models/ --json` / `gulliver fix --check models/` | lint every SQL file in a repo with line numbers; list proven same-rows rewrites |
 | (human) | `gulliver selftest security --json` | check the read-only gate itself: the bypass test set and the DuckDB sandbox (`fail` if a check fails) |
 | (human) | `gulliver audit verify [--head HASH]` | verify the hash chain over the ledger, receipts and approvals (`fail` if tampered) |

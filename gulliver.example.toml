@@ -102,3 +102,15 @@ channel = "cli"               # cli: a human runs `gulliver approve <receipt_id>
 # max_change_pct = 20
 # anomaly = true               # also judge row count, NULL rates and freshness against this check's own history
 # anomaly_sensitivity = 3.5    # band = median +/- sensitivity x 1.4826 x MAD over the last runs
+
+# Named queries an agent can list and run by name (gulliver query, MCP gulliver_query). Parameters are typed and
+# bound by the SQL parser, never pasted into the text; the run goes through the same budget gate as gulliver run.
+# [queries.orders_by_country]
+# description = "Orders per day for one country"
+# sql = "SELECT day, COUNT(*) AS orders FROM orders WHERE country = :country AND day >= :since GROUP BY day"
+# [queries.orders_by_country.params.country]
+# type = "string"          # string, integer, number, boolean, date or timestamp
+# example = "NL"           # used for the estimate in the list
+# [queries.orders_by_country.params.since]
+# type = "date"
+# default = "2026-01-01"   # a default makes the parameter optional

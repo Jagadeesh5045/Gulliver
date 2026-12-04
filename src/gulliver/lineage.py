@@ -55,8 +55,23 @@ class Model:
         return out
 
 
-def render(text: str, model_name: str = "this") -> tuple[str, set[str], set[str]]:
-    """Strip the Jinja that dbt models use, keep the SQL. Returns (sql, refs, sources)."""
+def render(text: str, model_name: str = "this", path: str | None = None) -> tuple[str, set[str], set[str]]:
+    """Render the Jinja that dbt models use, keep the SQL. Returns (sql, refs, sources).
+
+    The sandboxed renderer (jinja_lite) handles var(), {% set %}, {% if %}, {% for %} and project macros
+    (`path` says where the model lives, to find dbt_project.yml). Jinja outside that subset is stripped,
+    as before."""
+    if "{{" in text or "{%" in text:
+        from .dbt_render import render_model
+
+        result = render_model(text, model_name, path)
+        if result is not None:
+            return result.text.strip().rstrip(";"), result.refs, result.sources
+    return _strip_jinja(text, model_name)
+
+
+def _strip_jinja(text: str, model_name: str = "this") -> tuple[str, set[str], set[str]]:
+    """The older shim: resolve ref/source/this, drop every other tag, NULL for every other expression."""
     refs: set[str] = set()
     sources: set[str] = set()
 
@@ -92,7 +107,9 @@ class ModelEncodingError(ValueError):
         self.next_step = next_step
 
 
-def load_models(models_dir: str | None = None, manifest: str | None = None) -> dict[str, Model]:
+def load_models(models_dir: str | None = None, manifest: str | None = None,
+                compiled: str | None = None) -> dict[str, Model]:
+    """`compiled`: dbt's target/compiled folder; a model with a compiled file there is read from it."""
     models: dict[str, Model] = {}
     if manifest:
         data = json.loads(Path(manifest).read_text(encoding="utf-8"))
@@ -124,7 +141,14 @@ def load_models(models_dir: str | None = None, manifest: str | None = None) -> d
                 bad = exc.object[exc.start]
                 raise ModelEncodingError(
                     f"{path} is not UTF-8 text (byte {bad:#x} at position {exc.start})") from None
-            sql, refs, sources = render(text, name)
+            from . import dbt_render, jinja_lite
+
+            if jinja_lite.only_macros(text):   # a macro file is not a model
+                continue
+            sql, refs, sources = render(text, name, str(path))
+            compiled_sql = dbt_render.read_compiled(compiled, path)
+            if compiled_sql is not None:
+                sql = compiled_sql.strip().rstrip(";")
             models[name] = Model(name=name, sql=sql, path=str(path.relative_to(root)), refs=refs, sources=sources)
     return models
 

@@ -89,8 +89,76 @@ def compare_buckets(left: list[dict[str, Any]], right: list[dict[str, Any]]) -> 
     }
 
 
+# -- value samples: what a changed key holds on each side -----------------------------------------------------
+MAX_VALUE_KEYS = 20        # changed keys whose values are fetched
+MAX_VALUE_COLUMNS = 20     # differing columns shown per diff
+
+
+def value_keys(details: dict[str, Any], limit: int) -> tuple[list[str], list[str]]:
+    """(keys, columns) to fetch values for: the first changed sample keys with a known list of differing
+    columns (keys with more than one row on a side have none), and the columns that differ in any of them."""
+    changed = details.get("changed") or {}
+    per_key = changed.get("sample_columns") or {}
+    keys = [k for k in changed.get("sample") or [] if per_key.get(k)][:max(0, min(limit, MAX_VALUE_KEYS))]
+    columns: list[str] = []
+    for k in keys:
+        for col in per_key[k]:
+            if col not in columns:
+                columns.append(col)
+    return keys, columns[:MAX_VALUE_COLUMNS]
+
+
+def values_sql(engine: Engine, query: str, key: list[str], columns: list[str], keys: list[str]) -> str:
+    """Rows of `query` for exactly these key texts (as keys_sql spells them): gv_key plus the given columns."""
+    key_text = row_text(engine, key)
+    wanted = ", ".join("'" + k.replace("'", "''") + "'" for k in keys) or "''"
+    cols = ", ".join(engine.quote(c) for c in columns)
+    return (f"SELECT {key_text} AS gv_key{', ' + cols if cols else ''} FROM ({query}) AS gv_q "
+            f"WHERE {key_text} IN ({wanted}) LIMIT {len(keys) * 2 + 1}")
+
+
+def keep_values(details: dict[str, Any], left: list[dict[str, Any]], right: list[dict[str, Any]],
+                keys: list[str]) -> list[dict[str, Any]]:
+    """Put left vs right values of the differing columns under details["changed"]["values"].
+
+    `left` / `right` are the (already guarded) rows of values_sql, each with gv_key. A key that does not have
+    exactly one row on both sides, or a column a side did not return (denied by its policy), is left out."""
+    per_key = (details.get("changed") or {}).get("sample_columns") or {}
+
+    def by_key(rows: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+        out: dict[str, list[dict[str, Any]]] = {}
+        for row in rows:
+            out.setdefault(str(row.get("gv_key")), []).append(row)
+        return out
+
+    lmap, rmap = by_key(left), by_key(right)
+    samples: list[dict[str, Any]] = []
+    for k in keys:
+        if len(lmap.get(k, [])) != 1 or len(rmap.get(k, [])) != 1:
+            continue
+        l_row, r_row = lmap[k][0], rmap[k][0]
+        cols = {c: {"left": _cell(l_row, c), "right": _cell(r_row, c)} for c in per_key.get(k) or []
+                if _has(l_row, c) and _has(r_row, c)}
+        if cols:
+            samples.append({"key": k, "columns": cols})
+    if "changed" in details:
+        details["changed"]["values"] = samples
+    return samples
+
+
+def _has(row: dict[str, Any], column: str) -> bool:
+    return any(str(name).lower() == column.lower() for name in row)
+
+
+def _cell(row: dict[str, Any], column: str) -> Any:
+    return next((v for name, v in row.items() if str(name).lower() == column.lower()), None)
+
+
 def compare_keys(left: list[dict[str, Any]], right: list[dict[str, Any]], max_keys: int,
-                 columns: list[str] | None = None) -> dict[str, Any]:
+                 columns: list[str] | None = None, fetch_values: Any = None, value_keys_max: int = 0) -> dict[str, Any]:
+    """`fetch_values(keys, columns) -> (left rows, right rows)` (optional, with value_keys_max > 0): called for a
+    capped number of changed keys; their left vs right values are kept under changed["values"]. The callback
+    owns the gate and the result guard (features.diff passes one that uses both)."""
     lk: dict[str, list[int]] = {}
     rk: dict[str, list[int]] = {}
     lk_rows: dict[str, list[dict[str, Any]]] = {}
@@ -149,12 +217,19 @@ def compare_keys(left: list[dict[str, Any]], right: list[dict[str, Any]], max_ke
             "(see duplicate_keys)."
         )
 
-    return {
+    details = {
         "only_in_left": {"count": len(only_left), "sample": only_left[:max_keys]},
         "only_in_right": {"count": len(only_right), "sample": only_right[:max_keys]},
         "changed": changed_dict,
         "duplicate_keys": {"count": len(duplicates), "sample": duplicates[:max_keys]},
     }
+    if fetch_values is not None and value_keys_max > 0:
+        keys, value_columns = value_keys(details, value_keys_max)
+        if keys and value_columns:
+            fetched = fetch_values(keys, value_columns)
+            if fetched is not None:
+                keep_values(details, fetched[0], fetched[1], keys)
+    return details
 
 
 def translate(sql: str, source: str, target: str) -> dict[str, Any]:

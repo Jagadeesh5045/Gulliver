@@ -244,9 +244,55 @@ class Rendered:
         return all(r_end <= rs or r_start >= re_ for rs, re_, _, _ in self.regions)
 
 
-def render_jinja(source: str, model_name: str = "this") -> Rendered:
+def render_jinja(source: str, model_name: str = "this", path: str | os.PathLike[str] | None = None,
+                 dialect: str | None = None) -> Rendered:
+    """Render dbt Jinja and keep the position map. The sandboxed renderer (jinja_lite) handles var(), {% set %},
+    {% if %}, {% for %} and project macros; Jinja outside that subset is stripped by the older shim below."""
     if "{{" not in source and "{%" not in source and "{#" not in source:
         return Rendered(source, source)
+    from .dbt_render import render_model
+
+    result = render_model(source, model_name, path, dialect)
+    if result is not None:
+        regions: list[tuple[int, int, int, int]] = []
+        length = 0
+        for text, s_start, s_end, verbatim in result.pieces:
+            if not verbatim:
+                if regions and regions[-1][1] == length and regions[-1][3] == s_start:
+                    regions[-1] = (regions[-1][0], length + len(text), regions[-1][2], s_end)   # adjacent: one region
+                else:
+                    regions.append((length, length + len(text), s_start, s_end))
+            length += len(text)
+        return Rendered(result.text, source, regions)
+    return _strip_jinja(source, model_name)
+
+
+def render_compiled(source: str, compiled: str) -> Rendered:
+    """dbt's compiled SQL for a model, mapped back to the source by line: a compiled line points at the next
+    source line with the same text, else at the last line that matched. Columns are not mapped."""
+    src_lines = source.splitlines(keepends=True)
+    starts: list[int] = []
+    offset = 0
+    by_text: dict[str, list[int]] = {}
+    for i, line in enumerate(src_lines):
+        starts.append(offset)
+        offset += len(line)
+        if line.strip():
+            by_text.setdefault(line.strip(), []).append(i)
+    regions: list[tuple[int, int, int, int]] = []
+    last = 0
+    r_offset = 0
+    for line in compiled.splitlines(keepends=True):
+        hits = [i for i in by_text.get(line.strip(), ()) if i >= last]
+        if hits:
+            last = hits[0]
+        s = starts[last] if starts else 0
+        regions.append((r_offset, r_offset + len(line), s, s))
+        r_offset += len(line)
+    return Rendered(compiled, source, regions)
+
+
+def _strip_jinja(source: str, model_name: str = "this") -> Rendered:
     out: list[str] = []
     regions: list[tuple[int, int, int, int]] = []
     pos = 0
@@ -436,6 +482,7 @@ class FileResult:
     ignored: list[FileFinding] = field(default_factory=list)
     fixes: list[FileFix] = field(default_factory=list)
     bom: bool = False   # the file starts with a UTF-8 BOM (not part of `source`)
+    compiled: bool = False   # linted from dbt's compiled SQL (--compiled)
 
 
 class _Lines:
@@ -747,7 +794,7 @@ def _place_fix(result: FileResult, rendered: Rendered, lines: _Lines, chunk: Chu
 
 def lint_file(file: Path, dialect: str = "duckdb", config: LintConfig | None = None,
               metadata: Metadata | None = None, with_fixes: bool = True,
-              warn_unused_ignores: bool | None = None) -> FileResult:
+              warn_unused_ignores: bool | None = None, compiled: str | os.PathLike[str] | None = None) -> FileResult:
     config = config or LintConfig()
     unused_flag = config.warn_unused_ignores if warn_unused_ignores is None else warn_unused_ignores
     result = FileResult(display_path(file), file)
@@ -765,7 +812,18 @@ def lint_file(file: Path, dialect: str = "duckdb", config: LintConfig | None = N
         source = source[1:]
     result.source = source
     lines = _Lines(source)
-    rendered = render_jinja(source, file.stem.lower())
+    from . import dbt_render, jinja_lite
+
+    if jinja_lite.only_macros(source):   # {% macro %} definitions only: no statement to check
+        result.skipped.append({"statement": 0, "line": 1, "reason": "macro definitions only (not a model)"})
+        return result
+    compiled_sql = dbt_render.read_compiled(compiled, file)
+    if compiled_sql is not None:   # dbt's own output: exact SQL, positions by line, no edits
+        rendered = render_compiled(source, compiled_sql)
+        result.compiled = True
+        with_fixes = False
+    else:
+        rendered = render_jinja(source, file.stem.lower(), file, dialect)
     uses_this = bool(THIS_RE.search(source))
     found: list[FileFinding] = []
 
@@ -1006,7 +1064,8 @@ def fails(severity: str, fail_on: str) -> bool:
 def lint_paths(paths: list[str], dialect: str | None = None, config: LintConfig | None = None,
                fail_on: str | None = None, exclude: Iterable[str] = (), warn_unused_ignores: bool | None = None,
                metadata: Metadata | None = None, baseline: str | os.PathLike[str] | None = None,
-               write_baseline_to: str | os.PathLike[str] | None = None) -> dict[str, Any]:
+               write_baseline_to: str | os.PathLike[str] | None = None,
+               compiled: str | os.PathLike[str] | None = None) -> dict[str, Any]:
     """Lint files and folders. Returns a JSON-ready dict, plus the FileResult objects for the formatters under
     the private key `_results` (public() drops it)."""
     config = config or LintConfig()
@@ -1018,7 +1077,16 @@ def lint_paths(paths: list[str], dialect: str | None = None, config: LintConfig 
     if missing:
         return {"status": "error", "error": "Not found: " + ", ".join(missing),
                 "next_step": "Give existing .sql files or folders (or one SQL string in quotes)."}
-    results = [lint_file(f, dialect, config, metadata, warn_unused_ignores=warn_unused_ignores) for f in files]
+    if compiled:
+        from .dbt_render import check_compiled_dir
+
+        try:
+            check_compiled_dir(compiled)
+        except ValueError as exc:
+            return {"status": "error", "error": str(exc),
+                    "next_step": "Run `dbt compile`, then pass --compiled target/compiled."}
+    results = [lint_file(f, dialect, config, metadata, warn_unused_ignores=warn_unused_ignores, compiled=compiled)
+               for f in files]
     baseline = write_baseline_to or baseline or config.baseline
     baselined = baseline_fixed = 0
     written: int | None = None
@@ -1058,6 +1126,10 @@ def lint_paths(paths: list[str], dialect: str | None = None, config: LintConfig 
         "fixes": [x.as_dict() for x in fixes],
         "_results": results,
     }
+    if compiled:
+        out["compiled"] = {"dir": str(compiled), "files": sum(1 for r in results if r.compiled),
+                           "note": "Files with a compiled twin were linted from dbt's own SQL: lines are matched "
+                                   "by text (columns are not mapped) and no rewrite is placed."}
     if baseline:
         out["baselined"] = baselined
         out["baseline_fixed"] = baseline_fixed
