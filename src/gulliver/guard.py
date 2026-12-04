@@ -493,7 +493,7 @@ def mask_value(value: Any, action: str, category: str, salt: bytes) -> Any:
     return value  # pragma: no cover - actions are validated
 
 
-def _mask_secrets_in_text(text: str, action: str, salt: bytes,
+def _redact_secret_shapes(text: str, action: str, salt: bytes,
                           shapes: tuple[tuple[str, re.Pattern[str]], ...] = SECRET_SHAPES) -> tuple[str, list[str]]:
     found: list[str] = []
     for category, rx in shapes:
@@ -517,7 +517,7 @@ def mask_plan_text(settings: Settings, conn: Connection, nodes: list[dict[str, A
 
     def clean(value: Any) -> Any:
         if isinstance(value, str):
-            text, hits = _mask_secrets_in_text(value, policy.secrets, salt, policy.secret_shapes)
+            text, hits = _redact_secret_shapes(value, policy.secrets, salt, policy.secret_shapes)
             found.extend(hits)
             return text
         if isinstance(value, list):
@@ -1012,7 +1012,7 @@ def guard_preview(settings: Settings, conn: Connection, columns: list[str], prev
         for r in rows:
             for col, v in r.items():
                 if isinstance(v, str) and not (col in plan and plan[col]["action"] in ("mask", "hash", "deny")):
-                    new, found = _mask_secrets_in_text(v, policy.secrets, salt, policy.secret_shapes)
+                    new, found = _redact_secret_shapes(v, policy.secrets, salt, policy.secret_shapes)
                     if found:
                         r[col] = new
                         in_text.setdefault(col, set()).update(found)
@@ -1183,7 +1183,7 @@ def scrub_error(settings: Settings | None, conn: Connection, sql: str, dialect: 
         return m.group(0)
 
     text = _QUOTED.sub(repl, text)
-    text, _ = _mask_secrets_in_text(text, "mask", b"")
+    text, _ = _redact_secret_shapes(text, "mask", b"")
     return text
 
 

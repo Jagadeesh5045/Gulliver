@@ -41,7 +41,7 @@ def test_secret_scan_is_fast_on_long_cells(cell):
     start = time.perf_counter()
     for _, rx in guard.SECRET_SHAPES:
         rx.search(cell)
-    guard._mask_secrets_in_text(cell, "mask", b"")
+    guard._redact_secret_shapes(cell, "mask", b"")
     assert time.perf_counter() - start < 10   # was 30 s and more; now well under a second
 
 
@@ -51,7 +51,7 @@ def test_long_cell_run_is_fast_and_still_masks(settings):
     assert time.perf_counter() - start < 20
     assert r["status"] in ("ok", "warn") and r["cells_truncated"] == 1
     url = "postgresql://admin:hunter2secret@db.internal/prod"
-    masked, found = guard._mask_secrets_in_text("x" * 50_000 + " " + url + " tail", "mask", b"")
+    masked, found = guard._redact_secret_shapes("x" * 50_000 + " " + url + " tail", "mask", b"")
     assert found == ["credential_url"] and "hunter2secret" not in masked
 
 

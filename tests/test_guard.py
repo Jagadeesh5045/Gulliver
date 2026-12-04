@@ -485,7 +485,7 @@ def test_injection_signals_recognize_real_receipt_ids(settings):
 
 def test_token_shapes_masked_in_text():
     text = f"npm is {NPM_TOKEN}, pypi is {PYPI_TOKEN}, hf is {HF_TOKEN}; safe: npm_install, hf_model_v2, pypi-simple"
-    masked, found = guard._mask_secrets_in_text(text, "mask", b"salt")
+    masked, found = guard._redact_secret_shapes(text, "mask", b"salt")
     expected = (
         "npm is [masked:api_key], pypi is [masked:api_key], hf is [masked:api_key]; "
         "safe: npm_install, hf_model_v2, pypi-simple"
@@ -500,7 +500,7 @@ def test_credential_url_shapes_masked_in_text():
         "redis at redis://default:redispw@redis.cache.windows.net:6380/0. "
         "Safe URLs: https://example.com/a@b, postgresql://db.internal:5432/prod, ssh://git@github.com/org/repo.git."
     )
-    masked, found = guard._mask_secrets_in_text(text, "mask", b"salt")
+    masked, found = guard._redact_secret_shapes(text, "mask", b"salt")
     expected = (
         "Logs: connected to [masked:credential_url] successfully; "
         "redis at [masked:credential_url]. "
