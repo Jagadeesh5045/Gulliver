@@ -249,10 +249,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--metadata", action="store_true", help="Files mode: read table metadata from the connection "
                                                            "(partitions for GV004, column types for same-rows fixes)")
     p.add_argument("-o", "--output", metavar="PATH", help="Files mode: write the report to PATH (e.g. gulliver.sarif)")
+    p.add_argument("--migrations", action="store_true",
+                   help="Also check DDL with the migration rules (GM001+: locks, rewrites, drops); the SQL may hold "
+                        "several statements. With --metadata the findings are ranked by table size")
 
     p = sub.add_parser("rules", help="List the lint rules (id, name, default severity, autofix)")
     p.add_argument("--format", choices=["text", "markdown", "json"], default="text",
                    help="Output format (default text; markdown = README table; --json = json)")
+    p.add_argument("--family", choices=["scale", "migration", "dbt", "all"], default="scale",
+                   help="scale (GV, default), migration (GM), dbt (GP) or all")
 
     p = sub.add_parser("fix", help="Rewrite SQL to be cheaper, and say if the rows stay exactly the same")
     p.add_argument("sql", nargs="*", help="SQL text, '-' to read stdin, or .sql files and folders with --check/--write")
@@ -413,6 +418,19 @@ def build_parser() -> argparse.ArgumentParser:
     review_arguments(sub.add_parser("review", help="PR gate: lint, change type, downstream impact and cost of the "
                                                    "SQL models a branch changes (exit code 2 = do not merge)"))
 
+    p = sub.add_parser("test", help="Unit-test a SQL model on fixture rows in a private in-memory DuckDB "
+                                    "(exit code 4 when the rows differ)")
+    p.add_argument("model", help="The model's .sql file (dbt ref/source/config allowed), or '-' for stdin")
+    p.add_argument("--given", action="append", metavar="[TABLE=]FILE.csv",
+                   help="Fixture rows for a table the model reads; the table is the file name, or TABLE= (repeatable)")
+    p.add_argument("--expect", metavar="FILE.csv", help="The rows the model must return (order does not count)")
+    p.add_argument("--key", help="Key column(s), comma-separated: a changed row then shows the cells that differ")
+    p.add_argument("--generate", metavar="DIR", help="Write edge-case fixtures for every table the model reads, and "
+                                                     "expected.csv with today's result, into DIR")
+    p.add_argument("--seed", type=int, default=0, help="Seed for --generate; the same seed gives the same fixtures")
+    p.add_argument("--dialect", default=None, choices=sorted(DIALECTS),
+                   help="duckdb, postgres, bigquery or snowflake (default duckdb)")
+
     p = sub.add_parser("tools", help="Print tool definitions for MCP, OpenAI or Gemini function calling")
     p.add_argument("--format", choices=["mcp", "openai", "gemini"], default="mcp")
     p.add_argument("--toolset", default="all", help="all, core, pipeline, or a comma list of those and tool names")
@@ -468,6 +486,19 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
             files_flags = args.command == "lint" and bool(
                 args.format not in (None, "text", "json") or args.fail_on or args.exclude or args.warn_unused_ignores
                 or args.metadata or args.output or args.baseline or args.write_baseline)
+            if args.command == "lint" and args.migrations and (args.file or not lint_report.path_mode(args.sql)):
+                from . import migrations
+
+                if len(args.sql or []) > 1:
+                    raise ValueError("Give the migration SQL as one quoted string, or .sql files and folders")
+                args.sql = args.sql[0] if args.sql else None
+                settings = load_settings(config_path=args.config, dsn=args.dsn) if args.metadata else None
+                conn_name = (args.connection or settings.default_connection) if settings is not None else None
+                result = migrations.lint_for_agent(settings, _read_sql(args), args.dialect, conn_name)
+                if args.json:
+                    return _emit(result, True)
+                print(migrations.render_text(result))
+                return EXIT.get(str(result.get("status")), 1)
             if args.command == "fix" and (args.check or args.write):
                 if not args.sql:
                     raise ValueError("gulliver fix --check/--write needs .sql files or folders")
@@ -525,6 +556,20 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
                     return EXIT.get(str(result.get("status")), 1)
                 return _emit(result, args.json)
             return _emit(features.impact(args.target, args.models, args.manifest, dialect), args.json)
+        if args.command == "test":
+            from . import modeltest
+
+            if args.model == "-":
+                args.sql, args.file = "-", None
+            else:
+                args.sql, args.file = None, args.model
+            result = modeltest.for_agent(_read_sql(args), given=args.given, expect=args.expect,
+                                         key=[k.strip() for k in args.key.split(",") if k.strip()] if args.key else None,
+                                         dialect=args.dialect or "duckdb", generate_dir=args.generate, seed=args.seed)
+            if args.json:
+                return _emit(result, True)
+            print(modeltest.render_text(result))
+            return EXIT.get(str(result.get("status")), 1)
         if args.command == "review":
             from .review import cli as review_cli
 

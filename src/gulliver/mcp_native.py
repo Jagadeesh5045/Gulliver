@@ -66,7 +66,7 @@ CORE_TOOLS = ("gulliver_status", "gulliver_inspect", "gulliver_lint", "gulliver_
               "gulliver_rehearse", "gulliver_run", "gulliver_receipt")
 PIPELINE_TOOLS = ("gulliver_status", "gulliver_inspect", "gulliver_receipt", "gulliver_impact", "gulliver_drift",
                   "gulliver_diff", "gulliver_translate", "gulliver_incremental", "gulliver_check", "gulliver_top",
-                  "gulliver_review")
+                  "gulliver_review", "gulliver_migration_lint", "gulliver_test")
 TOOLSETS = {"core": CORE_TOOLS, "pipeline": PIPELINE_TOOLS}
 
 

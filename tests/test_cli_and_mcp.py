@@ -13,7 +13,8 @@ from gulliver.mcp_server import build_server, export_tools
 TOOLS = {"gulliver_status", "gulliver_inspect", "gulliver_lint", "gulliver_preflight", "gulliver_rehearse",
          "gulliver_run", "gulliver_receipt", "gulliver_impact", "gulliver_drift", "gulliver_translate",
          "gulliver_diff", "gulliver_incremental", "gulliver_check", "gulliver_fix", "gulliver_top",
-         "gulliver_review"}
+         "gulliver_review",
+         "gulliver_migration_lint", "gulliver_test"}
 
 
 def test_cli_status_json_after_command(demo_db, state, capsys):

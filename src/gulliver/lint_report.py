@@ -93,6 +93,32 @@ GITHUB_LEVEL = {"error": "error", "warn": "warning", "info": "notice"}
 GITLAB_SEVERITY = {"error": "major", "warn": "minor", "info": "info"}
 
 
+FAMILIES = ("scale", "migration", "dbt", "all")
+
+
+def _family_doc(rid: str) -> tuple[str, str, str, str] | None:
+    """Docs of a rule outside the scale family: GM (migrations.py) or GP (dbt_rules.py)."""
+    from . import dbt_rules, migrations
+
+    doc = migrations.RULE_DOCS.get(rid) or dbt_rules.RULE_DOCS.get(rid)
+    return (*doc, "none") if doc else None
+
+
+def family_rules(family: str) -> list[dict[str, Any]]:
+    """`gulliver rules --family`: scale (GV, the default), migration (GM), dbt (GP) or all."""
+    from . import dbt_rules, migrations
+
+    out: list[dict[str, Any]] = []
+    if family in ("scale", "all"):
+        out += rules()
+    if family in ("migration", "all"):
+        out += [{**r, "help_uri": INFO_URI + "/blob/main/docs/features/migrations.md"} for r in migrations.rules()]
+    if family in ("dbt", "all"):
+        out += [{**r, "help_uri": INFO_URI + "/blob/main/docs/features/dbt-project-rules.md"}
+                for r in dbt_rules.rules()]
+    return out
+
+
 def rules() -> list[dict[str, Any]]:
     out = []
     for rid in [*RULES, *META_RULES]:
@@ -284,7 +310,7 @@ def to_markdown(result: dict[str, Any]) -> str:
 
 
 def _rule_meta(rid: str) -> dict[str, Any]:
-    default, what, fix, autofix = RULE_DOCS.get(rid, ("warn", rule_name(rid), "", "none"))
+    default, what, fix, autofix = RULE_DOCS.get(rid) or _family_doc(rid) or ("warn", rule_name(rid), "", "none")
     rule: dict[str, Any] = {
         "id": rid,
         "name": rule_name(rid),
@@ -539,6 +565,10 @@ def cli_lint(args: Any) -> int:
 
     fmt = "json" if args.json and args.format in (None, "text") else (args.format or "text")
     config = load_lint_config(args.config)
+    if getattr(args, "migrations", False):  # --migrations: GM rules on every file, at their full severity
+        from dataclasses import replace
+
+        config = replace(config, migrations="on")
     write_to = args.write_baseline
     if write_to is True:   # --write-baseline with no path: use [lint] baseline
         write_to = config.baseline
@@ -572,6 +602,19 @@ def cli_fix(args: Any) -> int:
 
 def cli_rules(args: Any) -> int:
     fmt = getattr(args, "format", None) or "text"
+    family = getattr(args, "family", None) or "scale"
+    if family != "scale":  # GM (migration) and GP (dbt project) rules; the default output is unchanged
+        items = family_rules(family)
+        if args.json or fmt == "json":
+            print(json.dumps({**rules_result(), "rules": items, "family": family}, indent=2))
+        elif fmt == "markdown":
+            print("\n".join(["| Rule | Name | Severity |", "|---|---|---|",
+                             *(f"| {r['rule']} | {r['name']} | {r['default_severity']} |" for r in items)]))
+        else:
+            print("\n".join([f"{'rule':6} {'name':32} {'severity':8} description",
+                             *(f"{r['rule']:6} {r['name']:32} {r['default_severity']:8} {r['description']}"
+                               for r in items)]))
+        return 0
     if args.json or fmt == "json":
         print(json.dumps(rules_result(), indent=2))
     elif fmt == "markdown":

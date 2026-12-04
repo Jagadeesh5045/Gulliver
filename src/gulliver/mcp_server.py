@@ -52,6 +52,8 @@ More tools for pipelines:
 - gulliver_top: the most expensive repeated queries from query history, with priced same-rows fixes.
 - gulliver_review: before opening a PR, review the changed SQL models (new lint, breaking changes, downstream
   impact, cost per run and per month). status block means the team's review policy says do not merge.
+- gulliver_migration_lint: DDL / migrations (locks, table rewrites, removed columns), ranked by table size.
+- gulliver_test: unit-test a model on fixture rows in a private in-memory DuckDB; status fail = rows differ.
 
 Every result has `status` and `next_step`. Follow next_step. Status block means: do not try to work around it,
 change the SQL. Only SELECT, and CREATE/INSERT ... SELECT (when a human enabled writes), are accepted.
@@ -269,6 +271,7 @@ def build_server(toolset: str | None = None) -> Any:
 
     _register_feature_tools(server)
     _register_review_tool(server)
+    _register_ddl_and_test_tools(server)
     native.install(server, _guard, _settings, toolset)  # resources, prompts, --toolset
     _stamp_identity(server)
     return server
@@ -502,6 +505,73 @@ def _register_review_tool(server: Any) -> None:
         return _guard(review.for_agent, markdown=markdown, base=base, head=head, models_dir=models_dir,
                       manifest_base=manifest_base, manifest_head=manifest_head, connection=connection,
                       rehearse=rehearse, config_path=_ARGS["config"], manifest=manifest)
+
+
+def _register_ddl_and_test_tools(server: Any) -> None:
+    @server.tool(name="gulliver_migration_lint", annotations=READ_ONLY,
+                 description="Lint a schema migration (DDL), the statements gulliver_lint skips: ALTER TABLE forms "
+                             "that lock or rewrite a table, CREATE INDEX without CONCURRENTLY (Postgres), a NOT NULL "
+                             "column added without a default, removing a column or table, type changes, missing "
+                             "IF EXISTS, long transactions and full-table changes without WHERE (rules GM001-GM012). "
+                             "Takes the whole migration: several statements are fine. Nothing is run. With a "
+                             "connection it reads table sizes from the catalog (metadata only, free): lock rules "
+                             "become errors on big tables and the findings are ranked by size. status block = an "
+                             "error-level finding. Use gulliver_lint for SELECTs, gulliver_impact to see who "
+                             "reads a column you remove.")
+    def gulliver_migration_lint(
+        sql: Annotated[str, Field(description="The migration: one or more DDL / DML statements, separated by "
+                                              "semicolons, in file order (BEGIN / COMMIT included).")],
+        dialect: Annotated[Literal["duckdb", "postgres", "bigquery", "snowflake"] | None,
+                           Field(description="SQL dialect. Omit for the connection's, or postgres without "
+                                             "one. The lock rules are Postgres-only.")] = None,
+        connection: CONNECTION = None,
+    ) -> ToolResult:
+        from . import migrations
+
+        if connection is None:
+            try:
+                return migrations.lint_sql(sql, dialect or "postgres")
+            except Exception as exc:
+                return {"status": "error", "error": str(exc), "next_step": "Check the SQL and dialect."}
+        return _guard(migrations.lint_for_agent, sql, dialect, connection)
+
+    @server.tool(name="gulliver_test", annotations=READ_ONLY,
+                 description="Unit-test a SQL model: build its input tables from fixture rows in a private in-memory "
+                             "DuckDB (no connection, no user data, no cost), run the model and compare the result "
+                             "with the expected rows as a multiset. status ok = the rows match, fail = they "
+                             "differ; missing_rows, unexpected_rows and (with key) changed_rows show the difference "
+                             "row by row. Without an expectation it returns the rows the model produces (actual). "
+                             "generate=true returns starter fixtures with edge cases (NULLs, duplicates, boundary "
+                             "values) and today's result as CSV text in files, for you to review. Use it "
+                             "after changing a model; use gulliver_diff to compare two versions on real data.")
+    def gulliver_test(
+        sql: Annotated[str, Field(description="The model's SELECT (dbt ref/source/config Jinja allowed).")],
+        given: Annotated[list[str] | None, Field(description="Fixture CSV files, one per table the model reads: "
+                                                             "'table=/abs/path.csv', or a path whose file name "
+                                                             "is the table. Header line required; an empty "
+                                                             "cell is NULL; 'col:TYPE' sets a type.")] = None,
+        given_rows: Annotated[dict[str, list[dict[str, Any]]] | None,
+                              Field(description="Inline fixtures instead of files: {table: [row objects]}, at "
+                                                "least one row per table.")] = None,
+        expect: Annotated[str | None, Field(description="CSV file with the rows the model must return.")] = None,
+        expect_rows: Annotated[list[dict[str, Any]] | None,
+                               Field(description="Inline expected rows instead of a file.")] = None,
+        key: Annotated[list[str] | None, Field(description="Column(s) that identify a result row: changed rows "
+                                                           "then list the cells that differ.")] = None,
+        dialect: DIALECT = "duckdb",
+        generate: Annotated[bool, Field(description="Return generated edge-case fixtures and the current result "
+                                                    "instead of running a test.")] = False,
+        seed: Annotated[int, Field(description="Seed for generate; the same seed gives the same fixtures.")] = 0,
+    ) -> ToolResult:
+        from . import modeltest
+
+        try:
+            return native.typed(modeltest.for_agent(sql, given=given, given_rows=given_rows, expect=expect,
+                                                    expect_rows=expect_rows, key=key, dialect=dialect, seed=seed,
+                                                    generate_inline=generate))
+        except Exception as exc:  # never crash the server on one bad call
+            return {"status": "error", "error": f"{type(exc).__name__}: {exc}",
+                    "next_step": "Report this error to the human; it is a Gulliver bug."}
 
 
 def tool_schemas(toolset: str | None = None) -> list[dict[str, Any]]:
