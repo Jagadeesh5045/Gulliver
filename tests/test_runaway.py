@@ -928,6 +928,8 @@ def test_prune_cli(settings, capsys):
     data = json.loads(capsys.readouterr().out)
     assert data["status"] == "error"
     assert "period looks like" in data["error"]
+    assert data["next_step"] != "Check the arguments."
+    assert "--older-than" in data["next_step"]
 
     code = main(["prune", "--older-than", "99999999999d", "--dry-run", "--json"])
     assert code == 1
