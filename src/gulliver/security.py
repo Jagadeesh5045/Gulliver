@@ -366,6 +366,18 @@ def _secret_file(path: str, resolved: str | None = None) -> str | None:
     return None
 
 
+def secret_file_reason(path: str | os.PathLike[str]) -> str | None:
+    """Why Gulliver itself will not read this file as input data (a test fixture, a compiled model), or None.
+    The same rule as the SQL gate's GS004 for credential files: by name, and by the real path behind a symlink.
+    A path that does not exist is never refused here, so it is reported the way it always was."""
+    text = os.fspath(path)
+    try:
+        resolved = os.path.realpath(text)
+    except (OSError, ValueError):
+        resolved = None
+    return _secret_file(text, resolved)
+
+
 def check_path(raw: str, policy: SecurityPolicy) -> Violation | None:
     hit = _check_path(raw, policy)
     if hit is not None:

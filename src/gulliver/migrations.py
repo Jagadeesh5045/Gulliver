@@ -40,6 +40,8 @@ import sqlglot
 from sqlglot import exp
 from sqlglot.errors import SqlglotError
 
+from .identifiers import TableRef
+
 RULES = {
     "GM001": "add-not-null-without-default",
     "GM002": "index-not-concurrent",
@@ -359,6 +361,7 @@ def lint_statements(statements: list[tuple[int, str]], dialect: str = "postgres"
     findings: list[MigrationFinding] = []
     unchecked: list[dict[str, Any]] = []
     created: set[str] = set()
+    quoted: dict[str, str] = {}         # table as findings name it -> quoted reference, for names written in quotes
     checked = 0
     tx_start: int | None = None
     tx_locked: dict[str, int] = {}      # existing table -> first statement that locks it, in the open transaction
@@ -416,12 +419,21 @@ def lint_statements(statements: list[tuple[int, str]], dialect: str = "postgres"
         new = _created_table(tree)
         if new:
             created.add(new)
+        for node in tree.find_all(exp.Table):
+            plain = _name(node)
+            if plain and plain not in quoted and any(
+                    isinstance(node.args.get(k), exp.Identifier) and node.args[k].args.get("quoted")
+                    for k in ("this", "db", "catalog")):
+                quoted[plain] = TableRef(node, dialect).sql()
     close_transaction()
 
     if table_info is not None:
         refs = sorted({f.table for f in findings if f.table})
         try:
-            infos = table_info(refs) or {}
+            # a name the migration writes in quotes ("Order", s."odd.name") is looked up quoted, so it is the
+            # same table the statement changes (identifiers.py); plain names are looked up as before
+            found = table_info([quoted.get(r, r) for r in refs]) or {}
+            infos = {r: found.get(quoted.get(r, r).lower()) or found.get(r) for r in refs}
         except Exception:  # sizes are a bonus: a catalog problem must not hide the findings
             infos = {}
         for f in findings:

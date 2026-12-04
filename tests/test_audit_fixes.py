@@ -395,7 +395,8 @@ def test_mcp_refuses_unknown_arguments(mcp_server):
     data = res.structured_content
     assert res.is_error is True and data["status"] == "error"
     assert "conection, tabel" in data["error"] and "table, connection" in data["error"]
-    assert data["valid_arguments"] == ["table", "connection", "limit", "sensitive", "scan_rows"]
+    assert data["valid_arguments"] == ["table", "connection", "limit", "sensitive", "scan_rows", "search", "detail",
+                                       "offset"]
     assert json.loads(res.content[0].text) == data
     ok = _call(mcp_server, "gulliver_inspect", {"table": "events", "connection": None, "limit": 5})
     assert ok.is_error is False and ok.structured_content["status"] == "ok"

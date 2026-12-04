@@ -19,15 +19,15 @@ BigQuery and Snowflake the result says the plan is not read there; lint, estimat
 
 | Rule | Name | Fires when | Evidence |
 |---|---|---|---|
-| GP001 | seq-scan-on-big-table | a filter keeps at most 20% of a table of 100,000+ rows, and the table is read in full | estimated, or measured with analyze |
-| GP002 | sort-or-hash-spills | a sort or hash went to disk (analyze), or is estimated above `work_mem` (Postgres) or 1,000,000 rows | measured = warn, estimated = info |
-| GP003 | row-misestimate | the planner's row count is 10x or more off the measured one (analyze only) | measured |
-| GP004 | cross-join | a join without a condition | estimated or measured |
-| GP005 | nested-loop-large-inputs | a row-by-row join whose two inputs multiply to 10,000,000+ comparisons | estimated or measured |
+| GX001 | seq-scan-on-big-table | a filter keeps at most 20% of a table of 100,000+ rows, and the table is read in full | estimated, or measured with analyze |
+| GX002 | sort-or-hash-spills | a sort or hash went to disk (analyze), or is estimated above `work_mem` (Postgres) or 1,000,000 rows | measured = warn, estimated = info |
+| GX003 | row-misestimate | the planner's row count is 10x or more off the measured one (analyze only) | measured |
+| GX004 | cross-join | a join without a condition | estimated or measured |
+| GX005 | nested-loop-large-inputs | a row-by-row join whose two inputs multiply to 10,000,000+ comparisons | estimated or measured |
 
 Each finding has `rule`, `name`, `severity`, `evidence` (`estimated` or `measured`), `node` (id and operator in the
 `plan` list), `message`, `next_step`, and `related_lint` when a lint rule is about the same thing (GV003 for
-GP004, GV008 for GP005; other rules only when that lint rule fired on this SQL).
+GX004, GV008 for GX005; other rules only when that lint rule fired on this SQL).
 
 The result also has `executed` (true or false), `plan_source` (which EXPLAIN was read), `plan` (a flat list of at
 most 200 nodes; `plan_nodes_omitted` counts the rest), the usual `estimate`, `lint` and `gate`, and a `receipt_id`.
@@ -60,8 +60,11 @@ prediction. Gulliver never creates an index: the `ddl` is for a human to review,
 
 ## Limits
 
+- Plan nodes quote parts of the SQL (`filter`, `condition`, `sort_key`). Secret-shaped text in them, including
+  your own `[policy.patterns]` of kind `secret`, is masked like in a result preview, with a note.
+- Over MCP a cancelled `analyze` call stops the query on DuckDB.
 - The thresholds are fixed numbers, not tuned per database.
-- GP002 on DuckDB is estimate-only: its profile does not report spills.
+- GX002 on DuckDB is estimate-only: its profile does not report spills.
 - Postgres behaviour is tested against plans in the `EXPLAIN (FORMAT JSON)` shape and a fake connection for
   hypopg; the live Postgres suite does not cover it yet.
 - The index heuristic reads one query at a time; it does not weigh write cost or index size.

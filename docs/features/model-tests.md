@@ -22,7 +22,10 @@ Exit code: 0 when the rows match, 4 (`status: fail`) when they differ, 1 for a f
 ## Fixtures
 
 - One CSV per table the model reads, with a header row. The table is the file name (`events.csv` → `events`),
-  or `TABLE=FILE` for a qualified name. dbt `ref()` / `source()` are resolved like in lint.
+  or `TABLE=FILE` for a qualified name or one that needs quoting (`"my table"=rows.csv`). dbt `ref()` /
+  `source()` are resolved like in lint.
+- Only `.csv` files are read. A fixture that is a link to a credentials file (`gulliver.toml`, `*.env`, a key
+  file) is refused.
 - Types are read from how the values are spelled: `12` is an integer, `12.5` a decimal number, `2026-01-31` a
   date, `2026-01-31 10:00:00` a timestamp, `true` / `false` a boolean, anything else text. An empty cell is
   NULL. To set a type yourself, write it in the header: `amount:DECIMAL(10,2)` (quote the header cell when the
@@ -55,3 +58,8 @@ same files. Files of the same name in the folder are replaced.
   with the engine's message.
 - Column types come from the fixtures, not from your warehouse.
 - One model per call; it does not build upstream models (give their rows as fixtures).
+- The rows a result shows (`actual`, `missing_rows`, `unexpected_rows`, `changed_rows`) pass the result guard
+  with the policy of the default connection (`--connection` picks another), custom `[policy.patterns]` included:
+  fixtures are often copied from real tables. The comparison itself uses the real values; a masked cell that
+  differs is still listed as changed. The result is marked `untrusted`.
+- Over MCP a cancelled call stops the model.

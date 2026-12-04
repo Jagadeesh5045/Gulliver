@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from . import guard
+from . import guard, identifiers
 from .config import ConfigError, Connection, Settings
 from .core import _engine, _error, _fmt_bytes, _store, _table_infos
 from .engines import Engine, EngineError, dialect_for
@@ -41,9 +41,13 @@ def is_opaque(type_name: Any) -> bool:
     return t.endswith("[]") or t.startswith(_OPAQUE)
 
 
-def as_source(target: str) -> tuple[str, bool]:
-    """(FROM source, is a bare table name). A query becomes a derived table named gv_src."""
+def as_source(target: str, dialect: str = "duckdb") -> tuple[str, bool]:
+    """(FROM source, is a bare table name). A query becomes a derived table named gv_src. A table name is read
+    by the one parser for names (identifiers.py), so `my table`, `"Order"` and `order` work and come back quoted."""
     text = target.strip().rstrip(";").strip()
+    table = identifiers.table_sql(text, dialect)
+    if table is not None:
+        return table, True
     if text and all(ch.isalnum() or ch in "._`\"[]-" for ch in text):
         return text, True
     return f"({text}) AS gv_src", False
@@ -312,9 +316,9 @@ def profile(settings: Settings, target: str, connection: str | None = None, wher
                           f"Pass {name} between {low} and {top}.")
     if not target or not target.strip():
         return _error("Give a table name or a SELECT to profile.", "For example: gulliver profile events.")
-    source, bare = as_source(target)
     result: dict[str, Any] = {"action": "profile", "target": target.strip(), "where": where}
     try:
+        source, bare = as_source(target, dialect_for(settings.connection(connection).engine))
         with _engine(settings, connection) as (conn, engine):
             result.update(connection=conn.name, engine=conn.engine)
             out = profile_source(settings, conn, engine, source, bare, where, columns, top_k, bins, max_columns)

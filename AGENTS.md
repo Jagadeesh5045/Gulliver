@@ -28,7 +28,7 @@ real table (DuckDB, BigQuery, Snowflake or Postgres), especially when you do not
 | `gulliver_inspect` with `sensitive: true` | `gulliver inspect [table] --sensitive [--scan N] --json` | find columns that hold personal data or secrets, and the policy for each (mask, hash, deny) |
 | `gulliver_fix` with `verify: true` | `gulliver fix "SQL" --verify --json` | test each rewrite on generated edge-case data; read `changes[].verified_on_generated_data` and `counterexample`; a `dropped` change is a Gulliver bug |
 | `gulliver_status` (see `caller`) | `gulliver spend --by agent\|day\|table` | see your own spend and limits; humans get spend per agent, day or table |
-| `gulliver_explain` | `gulliver explain "SQL" [--analyze] --json` | read the query plan as findings (GP001-GP005) and get index candidates; `--analyze` executes the query and only runs inside the budget gate |
+| `gulliver_explain` | `gulliver explain "SQL" [--analyze] --json` | read the query plan as findings (GX001-GX005) and get index candidates; `--analyze` executes the query and only runs inside the budget gate |
 | `gulliver_profile` | `gulliver profile table [--where ...] --json` | see what columns hold (nulls, distinct, min/max, top values, histogram) in one budget-checked scan |
 | `gulliver_query` | `gulliver query [NAME -p k=v] --json` | list or run the named, parameterized queries a human defined in `gulliver.toml` |
 | `gulliver_inspect` with `search` | `gulliver inspect --search TEXT --detail names\|summary\|columns [--offset N] --json` | find tables by table or column name; ask for names first, then more detail |
@@ -86,8 +86,9 @@ Do not run the same query again and again. If `gulliver_run` returns `block` wit
 - `gulliver_diff` without `columns` returns `warn` and `identical: false` when one side has columns the other
   lacks (`column_differences`), even when the shared columns match (`shared_columns_identical: true`). Values are
   compared as text; `type_differences` and `status: warn` tell you when a column's type differs between the sides.
-- Table names that need quotes work quoted or plain in `inspect`, `check` and `diff` (`"my table"`, `my table`,
-  `"order"`); views can be inspected. A name with anything after it (`events x`, `events;drop`) is not found.
+- Table names that need quotes work quoted or plain in `inspect`, `check`, `diff` and `profile` (`"my table"`,
+  `my table`, `"order"`); views can be inspected. A name with anything after it (`events x`, `events;drop`) is
+  not found.
 - Over MCP, an argument a tool does not have is refused with `status: error` and `valid_arguments`; fix the name
   and call again. `status: error` results have `isError: true`.
 

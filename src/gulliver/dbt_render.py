@@ -244,7 +244,13 @@ def read_compiled(compiled_dir: str | os.PathLike[str] | None, file: str | os.Pa
     if not compiled_dir:
         return None
     twin = compiled_twin(compiled_dir, file)
-    return _read(twin) if twin is not None else None
+    if twin is None:
+        return None
+    from .security import secret_file_reason
+
+    if secret_file_reason(twin):   # a link to gulliver.toml or a key file is not a compiled model
+        return None
+    return _read(twin)
 
 
 def check_compiled_dir(compiled_dir: str | os.PathLike[str] | None) -> None:

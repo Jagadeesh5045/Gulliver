@@ -57,4 +57,5 @@ path under the compiled folder (`target/compiled/<project>/models/...`) and read
 without a compiled file is rendered as described above. The lint result says how many files used compiled SQL
 (`compiled.files`). Positions are matched line by line to your source where the lines are the same and fall back
 to the top of the file otherwise, and no autofix is offered for a compiled file. `--compiled` is not yet a flag
-of `gulliver review` or `gulliver drift`; `review` can read a dbt manifest instead.
+of `gulliver review` or `gulliver drift`; `review` can read a dbt manifest instead. A compiled file that is a
+link to a credentials file (`gulliver.toml`, `*.env`, a key file) is not read; the model is rendered instead.

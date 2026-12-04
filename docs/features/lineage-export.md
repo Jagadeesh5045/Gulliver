@@ -8,8 +8,8 @@ gulliver lineage --models models --format openlineage --namespace warehouse.prod
 gulliver lineage --manifest target/manifest.json --format openlineage --json    # one JSON result
 ```
 
-MCP: `gulliver_impact(models=..., format="mermaid" | "openlineage")` without a target (the namespace is
-`gulliver`; `--namespace` is a CLI option). Without `--format` the output is unchanged.
+MCP: `gulliver_impact(models_dir=..., format="mermaid" | "openlineage", namespace=null)` without a target (the
+namespace is `gulliver` unless you pass one). Without `--format` the output is unchanged.
 
 ## Mermaid
 

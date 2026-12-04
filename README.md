@@ -103,7 +103,7 @@ And for the pipeline around the query (details in [Pipeline tools](#pipeline-too
 | `gulliver_check` | Data quality in one cheap scan: unique keys, not null, accepted values, ranges, freshness, row-count jumps. |
 | `gulliver_top` | "Which repeated queries cost the most, and how do I fix them?" Query history grouped by shape, with same-rows fixes priced per month. |
 | `gulliver_review` | "Is this pull request safe to merge?" New lint, breaking changes, downstream impact and cost per month of the changed models. |
-| `gulliver_explain` | "Why is this query slow?" The query plan as findings (GP001-GP005) with a next step, plus index candidates labeled heuristic or confirmed. `EXPLAIN ANALYZE` only inside the budget gate. [Details](docs/features/explain.md) |
+| `gulliver_explain` | "Why is this query slow?" The query plan as findings (GX001-GX005) with a next step, plus index candidates labeled heuristic or confirmed. `EXPLAIN ANALYZE` only inside the budget gate. [Details](docs/features/explain.md) |
 | `gulliver_profile` | "What is in this column?" Null share, distinct count, min, max, top values and a histogram in one budget-checked scan, through the result guard. [Details](docs/features/profile.md) |
 | `gulliver_query` | Named queries a human defined in `gulliver.toml`, with typed parameters that are bound, never pasted. Still gated, with an estimate and a receipt. [Details](docs/features/queries.md) |
 
@@ -232,8 +232,8 @@ ready-made function-calling definitions for the OpenAI or Gemini APIs.
 
 ### More of MCP than tools
 
-All 18 tool schemas take about 36.1 KB of the agent's context. `gulliver-mcp --toolset core` loads only the
-8 query tools (about 13.3 KB); `--toolset pipeline` loads the pipeline tools; a comma list mixes sets and tool
+All 21 tool schemas take about 48.3 KB of the agent's context. `gulliver-mcp --toolset core` loads only the
+8 query tools (about 15.3 KB); `--toolset pipeline` loads the pipeline tools; a comma list mixes sets and tool
 names. The server also offers resources (`gulliver://rules`, `gulliver://status`, table metadata, receipts),
 prompts (`safe-query-loop`, `refactor-and-prove`, `make-incremental`), progress during a rehearsal, and a typed
 `outputSchema` on every tool.
@@ -264,7 +264,7 @@ measured in this repository. Open an issue if something here is wrong or out of 
 | Index tuning, health checks | – | – | ✓ | Postgres observability tools | opt-in health check | – | – |
 | Lineage, data diff, drift, incremental, quality checks | ✓ | – | – | – | – | – | lineage and many more tools |
 | Engines | DuckDB, Postgres (tested in CI); BigQuery, Snowflake (beta, tested with fakes) | BigQuery, Snowflake, Databricks | Postgres | many | Postgres, MySQL, MariaDB, SQL Server, Oracle, SQLite | Supabase Postgres | about 10 warehouses |
-| Tool schema in the agent's context | 18 tools, 36.1 KB; `--toolset core` 13.3 KB | 4 tools | 9 tools | ≈19k tokens for 28 tools (measured by DBHub) | ≈1.4k tokens (its own claim) | ≈19k tokens (measured by DBHub) | 100+ tools |
+| Tool schema in the agent's context | 21 tools, 48.3 KB; `--toolset core` 15.3 KB | 4 tools | 9 tools | ≈19k tokens for 28 tools (measured by DBHub) | ≈1.4k tokens (its own claim) | ≈19k tokens (measured by DBHub) | 100+ tools |
 | Open source | ✓ MIT | ✓ MIT | ✓ MIT | ✓ | ✓ | ✓ | ✓ MIT |
 
 **SQL in CI and on pull requests**
@@ -890,6 +890,8 @@ migration|dbt`):
 | Migration (DDL) | GM001-GM012 | `gulliver lint --migrations`, files that look like migrations, `gulliver_migration_lint` |
 | dbt project | GP001-GP004 | `gulliver review` with a dbt manifest, on changed models |
 
+Plan findings from `gulliver explain` are GX001-GX005 ([docs/features/explain.md](docs/features/explain.md)).
+
 ## CLI reference
 
 ```
@@ -931,8 +933,7 @@ gulliver audit verify [--head HASH]   check the hash chain over ledger, receipts
 gulliver prune [--older-than 30d] [--keep-last N] [--dry-run]   clean up old receipts and expired approvals; keep-last must be at least 0
 gulliver tools --format mcp|openai|gemini [--toolset core|pipeline|all|NAMES]
 gulliver mcp [--http] [--host HOST] [--port N] [--allowed-host NAME] [--toolset core|pipeline|all|NAMES]   start the MCP server
-gulliver mcp [--http] [--host HOST] [--port N] [--toolset core|pipeline|all|NAMES]   start the MCP server
-gulliver explain SQL [--analyze] [--no-indexes]   the plan as findings (GP001-GP005) and index candidates; --analyze only inside the gate
+gulliver explain SQL [--analyze] [--no-indexes]   the plan as findings (GX001-GX005) and index candidates; --analyze only inside the gate
 gulliver profile TARGET [--where W] [--columns a,b] [--top-k 5] [--bins 10] [--max-columns 30]   column profile in one gated scan
 gulliver query [NAME] [-p NAME=VALUE]... [--params-json JSON] [--max-rows N] [--limit 20] [--offset 0]   named queries from gulliver.toml
 gulliver inspect --search TEXT [--detail names|summary|columns] [--limit 25] [--offset 0]   find tables by table or column name

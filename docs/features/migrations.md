@@ -68,7 +68,8 @@ skipped": that is the query lint, which has nothing to say about DDL.
 
 With table metadata (`--metadata`, or `connection` over MCP) each finding carries `table_rows`, and the rules
 whose cost grows with the table (index builds, rewrites, validations, full-table writes) change severity: `error`
-from 1,000,000 rows, `info` under 10,000 rows. Findings are sorted with the biggest table first.
+from 1,000,000 rows, `info` under 10,000 rows. Findings are sorted with the biggest table first. A table the
+migration names in quotes (`"Order"`, `app."odd.name"`) is looked up as that exact table.
 
 ## Limits
 

@@ -10,7 +10,7 @@ load fewer tool schemas.
   auto-approve limit to avoid it, which is the opposite of what the limit is for.
 - Clients that never read AGENTS.md do not know the loop (inspect, preflight, rehearse, run, receipt).
 - Agents call `gulliver_inspect` again and again for the same context.
-- All 18 tool schemas take about 36 KB of the agent's context, even when the task only needs the query loop.
+- All 21 tool schemas take about 48 KB of the agent's context, even when the task only needs the query loop.
 - A rehearsal on a slow warehouse looks like a hung call.
 
 ## Approval in the MCP client (elicitation), opt-in
@@ -132,9 +132,10 @@ gulliver mcp --toolset core                  # same through the main CLI
 gulliver tools --format openai --toolset core
 ```
 
-Sizes measured with mcp 2.3.0 (`tools/list` JSON, with the output schemas): all 16 tools 33.5 KB, `core`
-(8 tools) 14.6 KB, `pipeline` (11 tools) 23.3 KB. Input schemas only (`gulliver tools`): 27.1 KB, 11.2 KB and
-19.0 KB.
+Sizes measured with mcp 2.3.0 (`tools/list` JSON, with the output schemas): all 21 tools 48.3 KB, `core`
+(8 tools) 15.3 KB, `pipeline` (13 tools) 31.4 KB. Input schemas only (`gulliver tools`): 39.9 KB, 12.0 KB and
+26.3 KB. `gulliver_explain`, `gulliver_profile` and `gulliver_query` are in `all` only: add them by name
+(`--toolset core,gulliver_profile`).
 
 ## Typed output
 
@@ -153,9 +154,10 @@ open schema before; the typed schema adds about 200 bytes per tool.
 - **`isError`.** A result with `status: error` (engine or config problem, bad arguments) is sent with
   `isError: true` (mcp 2.x). `block`, `fail`, `needs_rehearsal` and `needs_approval` are answers, so they keep
   `isError: false`. `structuredContent` and the text block are the same as before in both cases.
-- **Cancelling.** When the client sends `notifications/cancelled` for a `gulliver_run` or `gulliver_rehearse`
-  call, the server interrupts the DuckDB query instead of letting it finish in the background. Postgres, BigQuery
-  and Snowflake queries still run until their own timeout.
+- **Cancelling.** When the client sends `notifications/cancelled` for a `gulliver_run`, `gulliver_rehearse`,
+  `gulliver_profile`, `gulliver_query`, `gulliver_explain` or `gulliver_test` call, the server interrupts the
+  DuckDB query instead of letting it finish in the background. Postgres, BigQuery and Snowflake queries still
+  run until their own timeout.
 
 ## HTTP off loopback
 
@@ -182,8 +184,8 @@ flag, so it is not visible in the process list.
 - Needs mcp >= 2. With mcp 1.x the server falls back to `needs_approval` (the CLI channel), untested there.
 - With the channel on, each `gulliver_run` does one extra dry estimate and runaway check before the run (no
   table data read; the data-version signal reads table metadata); on the 2026-07-28 round trip it is two.
-- Progress is best effort: a ladder that stops early ends before `3 of 3`. Cancelling a rehearsal does not yet stop
-  the engine job.
+- Progress is best effort: a ladder that stops early ends before `3 of 3`. Cancelling a rehearsal stops the
+  engine job on DuckDB only.
 - URL-mode elicitation is not used.
 - On the 2026-07-28 round trip, a client whose form fails aborts the `tools/call` itself (it raises instead of
   answering), so the server never hears of it and there is no `receipt_id`; the agent gets a client error. Call

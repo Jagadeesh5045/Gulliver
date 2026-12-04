@@ -40,8 +40,10 @@ import duckdb
 import sqlglot
 from sqlglot import exp
 
-from . import lineage, verify
+from . import cancel, lineage, verify
 from .diffing import translate
+from .identifiers import parse_table_ref
+from .security import secret_file_reason
 from .sqlsafety import base_tables, classify, table_ref
 
 MAX_FIXTURE_BYTES = 5_000_000
@@ -54,7 +56,6 @@ MAX_TYPE_TRIALS = 400
 INFER_TYPES = ("BOOLEAN", "BIGINT", "DOUBLE", "DATE", "TIMESTAMP", "VARCHAR")
 NULL_ONLY_TYPES = ("INTEGER", "VARCHAR", "DOUBLE", "TIMESTAMP", "DATE", "BOOLEAN")
 _TYPE_RE = re.compile(r"[A-Za-z][A-Za-z0-9_ ]{0,40}(?:\(\s*\d{1,4}(?:\s*,\s*\d{1,4})?\s*\))?")
-_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*(?:\.[A-Za-z_][A-Za-z0-9_$]*){0,2}")
 _FILE_SAFE = re.compile(r"[^A-Za-z0-9_.\-]")
 
 
@@ -157,9 +158,13 @@ def read_fixture_file(path: str, name: str | None = None) -> Fixture:
     p = Path(path)
     if p.suffix.lower() != ".csv":
         raise FixtureError(f"{path}: fixtures are .csv files", "Save the fixture as CSV with a header line.")
-    table = name or p.stem
-    if not _NAME_RE.fullmatch(table):
-        raise FixtureError(f"{path}: '{table}' is not a usable table name",
+    why = secret_file_reason(p)
+    if why:   # a .csv name that is a link to gulliver.toml, a key file, ...
+        raise FixtureError(f"{path} is not read as a fixture: {why}",
+                           "Give a CSV file with test rows; credentials and config files are never read.")
+    table = table_name(name or p.stem)
+    if table is None:
+        raise FixtureError(f"{path}: '{name or p.stem}' is not a usable table name",
                            "Name the table explicitly: --given table_name=path.csv")
     with open(p, "rb") as fh:
         raw = fh.read(MAX_FIXTURE_BYTES + 1)
@@ -173,10 +178,19 @@ def read_fixture_file(path: str, name: str | None = None) -> Fixture:
     return parse_csv(text, table, str(path))
 
 
+def table_name(text: str) -> str | None:
+    """The table a fixture stands for, as the model's reference reads once its quotes are gone: `raw.events`,
+    `"my table"` and `my table` are all usable (one parser for names: identifiers.py); `events x; drop` is not."""
+    ref = parse_table_ref(str(text), "duckdb")
+    if ref is None or ref.is_function:
+        return None
+    return ".".join(p for p in ref.parts() if p)
+
+
 def parse_given(spec: str) -> Fixture:
-    """`events.csv` (table events) or `raw.events=fixtures/e.csv`."""
+    """`events.csv` (table events), `raw.events=fixtures/e.csv` or `"my table"=fixtures/t.csv`."""
     name, sep, path = spec.partition("=")
-    if sep and _NAME_RE.fullmatch(name.strip()) and path.strip():
+    if sep and path.strip() and table_name(name.strip()) is not None:
         return read_fixture_file(path.strip(), name.strip())
     return read_fixture_file(spec.strip())
 
@@ -377,6 +391,7 @@ def run_test(sql: str, given: list[Fixture], expect: Fixture | None = None, dial
     started = time.monotonic()
     base: dict[str, Any] = {"action": "test", "engine": "duckdb", "dialect": dialect}
     con = None
+    token = cancel.current()
     try:
         model_sql, refs = _prepare(sql, dialect)
         chosen, missing, unused = _match(given, refs)
@@ -386,10 +401,16 @@ def run_test(sql: str, given: list[Fixture], expect: Fixture | None = None, dial
                     "next_step": "Add --given table=path.csv for each of them (MCP: given or given_rows), or "
                                  "write starter fixtures with --generate DIR."}
         con = _connect()
+        if token is not None:   # an MCP client that cancels the call stops the model here too
+            if token.cancelled:
+                return {**base, "status": "error", "error": cancel.MESSAGE, "next_step": "Call again when needed."}
+            token.attach(con)
         schema = _load(con, model_sql, refs, chosen)
         try:
             _run(con, f"CREATE TABLE gv_actual AS SELECT * FROM ({model_sql}) AS gv_model")
         except duckdb.InterruptException:
+            if cancel.cancelled():
+                return {**base, "status": "error", "error": cancel.MESSAGE, "next_step": "Call again when needed."}
             return {**base, "status": "error", "error": f"The model ran longer than {QUERY_TIMEOUT_S:g} s on "
                     "the fixtures.", "next_step": "Use smaller fixtures."}
         except duckdb.Error as exc:
@@ -425,8 +446,14 @@ def run_test(sql: str, given: list[Fixture], expect: Fixture | None = None, dial
     except sqlglot.errors.SqlglotError as exc:
         return {**base, "status": "error", "error": f"Could not parse the model: {str(exc).splitlines()[0]}",
                 "next_step": "Check the SQL and the dialect."}
+    except duckdb.InterruptException:
+        if not cancel.cancelled():
+            raise
+        return {**base, "status": "error", "error": cancel.MESSAGE, "next_step": "Call again when needed."}
     finally:
         if con is not None:
+            if token is not None:
+                token.detach(con)
             con.close()
 
 
@@ -635,9 +662,84 @@ def write_generated(result: dict[str, Any], folder: str) -> dict[str, Any]:
 def for_agent(sql: str, given: list[str] | None = None, given_rows: dict[str, Any] | None = None,
               expect: str | None = None, expect_rows: Any = None, key: list[str] | None = None,
               dialect: str = "duckdb", generate_dir: str | None = None, seed: int = 0,
-              generate_inline: bool = False) -> dict[str, Any]:
+              generate_inline: bool = False, settings: Any = None,
+              connection: str | None = None) -> dict[str, Any]:
     """One entry point for the CLI and the MCP tool. `generate_dir` writes the starter fixtures there (CLI);
-    `generate_inline` returns them as text in `files` (MCP: the tool itself writes nothing)."""
+    `generate_inline` returns them as text in `files` (MCP: the tool itself writes nothing).
+
+    The rows a test shows (actual, missing, unexpected, changed cells) pass the result guard with the policy of
+    `settings` (the default connection's, or `connection`), or the built-in policy without settings."""
+    return guard_rows(_for_agent(sql, given, given_rows, expect, expect_rows, key, dialect, generate_dir, seed,
+                                 generate_inline), settings, connection)
+
+
+def _guard_context(settings: Any, connection: str | None) -> tuple[Any, Any]:
+    from .config import Budget, ConfigError, Connection, Settings
+
+    if settings is not None:
+        try:
+            return settings, settings.connection(connection)
+        except ConfigError:
+            pass
+    conn = Connection("test", "duckdb", {})
+    return Settings(connections={"test": conn}, default_connection="test", budget=Budget(),
+                    state_dir=Path(".gulliver")), conn
+
+
+def guard_rows(result: dict[str, Any], settings: Any = None, connection: str | None = None) -> dict[str, Any]:
+    """Send every row a test result shows through the result guard: secrets are masked, columns the policy
+    masks or denies stay hidden (custom [policy.patterns] included), and the result is marked untrusted.
+    Fixture rows are often copied from real tables, so they are data like any other."""
+    from . import guard
+    from .config import ConfigError
+
+    lists = [k for k in ("actual", "missing_rows", "unexpected_rows") if result.get(k)]
+    changed = result.get("changed_rows") or []
+    if not lists and not changed:
+        return result
+    notes: dict[str, Any] = {}
+
+    def protect(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, str]]:
+        columns = list(dict.fromkeys(c for r in rows for c in r))
+        full = [{c: r.get(c) for c in columns} for r in rows]
+        out = guard.guard_preview(ctx_settings, conn, columns, full, {})
+        for key in ("data_warnings", "sensitive_columns", "injection"):
+            for item in out.get(key) or []:
+                if item not in notes.setdefault(key, []):
+                    notes[key].append(item)
+        if out.get("truncated_by"):
+            notes["truncated_by"] = out["truncated_by"]
+        renamed = dict(zip(columns, out["columns"], strict=True))
+        return [{renamed[c]: g.get(renamed[c]) for c in src} for src, g in zip(rows, out["preview"], strict=False)], renamed
+
+    try:
+        ctx_settings, conn = _guard_context(settings, connection)
+        for key in lists:
+            result[key], _ = protect(result[key])
+        if changed:
+            sides = {}
+            for side in ("expected", "actual"):
+                sides[side] = protect([{**row["key"], **{c: d[side] for c, d in row["differences"].items()}}
+                                       for row in changed])
+            (want, names), (got, _) = sides["expected"], sides["actual"]
+            kept = []
+            for row, w, g in zip(changed, want, got, strict=False):
+                kept.append({"key": {names[k]: w.get(names[k]) for k in row["key"]},
+                             "differences": {names[c]: {"expected": w.get(names[c]), "actual": g.get(names[c])}
+                                             for c in row["differences"]}})
+            result["changed_rows"] = kept
+    except ConfigError as exc:   # a policy that cannot be read: show no rows rather than unguarded ones
+        for key in (*lists, "changed_rows"):
+            result.pop(key, None)
+        result.setdefault("notes", []).append(f"Rows are not shown: the result policy could not be read ({exc}).")
+        return result
+    result.update(untrusted=True, data_notice=guard.DATA_NOTICE, **notes)
+    return result
+
+
+def _for_agent(sql: str, given: list[str] | None, given_rows: dict[str, Any] | None, expect: str | None,
+               expect_rows: Any, key: list[str] | None, dialect: str, generate_dir: str | None, seed: int,
+               generate_inline: bool) -> dict[str, Any]:
     try:
         if generate_inline:
             return generate(sql, dialect, seed)
@@ -645,9 +747,10 @@ def for_agent(sql: str, given: list[str] | None = None, given_rows: dict[str, An
             return write_generated(generate(sql, dialect, seed), generate_dir)
         fixtures = [parse_given(spec) for spec in given or []]
         for name, rows in (given_rows or {}).items():
-            if not _NAME_RE.fullmatch(str(name)):
+            table = table_name(str(name))
+            if table is None:
                 raise FixtureError(f"'{name}' is not a usable table name")
-            fixtures.append(from_rows(rows, str(name)))
+            fixtures.append(from_rows(rows, table))
         names = [f.name for f in fixtures]
         if len(set(names)) != len(names):
             raise FixtureError("the same table is given twice")

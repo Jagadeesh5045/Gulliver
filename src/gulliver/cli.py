@@ -575,9 +575,14 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
                 args.sql, args.file = "-", None
             else:
                 args.sql, args.file = None, args.model
+            try:   # only for the result policy (masking, custom patterns); a test needs no connection
+                test_settings = load_settings(config_path=args.config, dsn=args.dsn)
+            except ConfigError:
+                test_settings = None
             result = modeltest.for_agent(_read_sql(args), given=args.given, expect=args.expect,
                                          key=[k.strip() for k in args.key.split(",") if k.strip()] if args.key else None,
-                                         dialect=args.dialect or "duckdb", generate_dir=args.generate, seed=args.seed)
+                                         dialect=args.dialect or "duckdb", generate_dir=args.generate, seed=args.seed,
+                                         settings=test_settings, connection=args.connection)
             if args.json:
                 return _emit(result, True)
             print(modeltest.render_text(result))

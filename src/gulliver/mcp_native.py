@@ -484,6 +484,12 @@ async def _cancellable(work: Any) -> Any:
         raise
 
 
+async def cancellable(guard: Any, fn: Any, *args: Any, **kwargs: Any) -> Any:
+    """A tool that runs a query (profile, a named query, explain analyze, a model test) in a worker thread, so a
+    client that cancels the call also stops the engine."""
+    return await _cancellable(functools.partial(guard, fn, *args, **kwargs))
+
+
 # -- progress -----------------------------------------------------------------------------------------------
 async def rehearse_tool(guard: Any, ctx: Any, **kwargs: Any) -> dict[str, Any]:
     """core.rehearse in a worker thread, with one MCP progress notification per finished rung.

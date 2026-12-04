@@ -5,22 +5,22 @@ the query is NOT executed. `analyze=true` asks for EXPLAIN ANALYZE, which runs t
 when the budget gate would let `gulliver_run` run it, and the result always says which of the two happened
 (`executed`, `plan_source`).
 
-Plan rules (GP...) are separate from the lint rules (GV...): lint reads the SQL text, these read what the planner
+Plan rules (GX...) are separate from the lint rules (GV...): lint reads the SQL text, these read what the planner
 decided. Each finding names the plan node, the lint rule about the same problem when there is one, and a
 concrete next step.
 
-  GP001 seq-scan-on-big-table      a filter that reads a whole big table
-  GP002 sort-or-hash-spills        a sort or hash that goes (or is expected to go) to disk
-  GP003 row-misestimate            the planner's row count is far from the measured one (analyze only)
-  GP004 cross-join                 a join without a condition
-  GP005 nested-loop-large-inputs   a row-by-row join over two large inputs
+  GX001 seq-scan-on-big-table      a filter that reads a whole big table
+  GX002 sort-or-hash-spills        a sort or hash that goes (or is expected to go) to disk
+  GX003 row-misestimate            the planner's row count is far from the measured one (analyze only)
+  GX004 cross-join                 a join without a condition
+  GX005 nested-loop-large-inputs   a row-by-row join over two large inputs
 """
 
 from __future__ import annotations
 
 from typing import Any
 
-from . import guard, indexadvisor
+from . import cancel, guard, indexadvisor
 from .config import ConfigError, Settings
 from .core import _engine, _error, _fmt_usd, _gate, _scrubbed, _store, _table_infos
 from .engines import Engine, EngineError, dialect_for
@@ -30,26 +30,27 @@ from .security import policy_for
 from .sqlsafety import SYNTAX_ERROR_NEXT_STEP, classify
 
 PLAN_RULES = {
-    "GP001": "seq-scan-on-big-table",
-    "GP002": "sort-or-hash-spills",
-    "GP003": "row-misestimate",
-    "GP004": "cross-join",
-    "GP005": "nested-loop-large-inputs",
+    "GX001": "seq-scan-on-big-table",
+    "GX002": "sort-or-hash-spills",
+    "GX003": "row-misestimate",
+    "GX004": "cross-join",
+    "GX005": "nested-loop-large-inputs",
 }
 # the lint rules about the same problem, most specific first
 RELATED_LINT = {
-    "GP001": ("GV005", "GV013", "GV004"),
-    "GP002": ("GV006", "GV011"),
-    "GP003": (),
-    "GP004": ("GV003",),
-    "GP005": ("GV008", "GV003"),
+    "GX001": ("GV005", "GV013", "GV004"),
+    "GX002": ("GV006", "GV011"),
+    "GX003": (),
+    "GX004": ("GV003",),
+    "GX005": ("GV008", "GV003"),
 }
-BIG_TABLE_ROWS = 100_000          # GP001: tables smaller than this are cheap to scan
-SELECTIVE_SHARE = 0.2             # GP001: the filter keeps at most this share of the table
-BIG_SORT_ROWS = 1_000_000         # GP002 (estimated): rows sorted or hashed without a known memory limit
-MISESTIMATE_FACTOR = 10.0         # GP003
+_PLAN_TEXT = ("filter", "index_cond", "condition", "join_filter", "sort_key")   # plan fields that quote SQL text
+BIG_TABLE_ROWS = 100_000          # GX001: tables smaller than this are cheap to scan
+SELECTIVE_SHARE = 0.2             # GX001: the filter keeps at most this share of the table
+BIG_SORT_ROWS = 1_000_000         # GX002 (estimated): rows sorted or hashed without a known memory limit
+MISESTIMATE_FACTOR = 10.0         # GX003
 MISESTIMATE_MIN_ROWS = 1_000
-BIG_PRODUCT_ROWS = 10_000_000     # GP004 (error) / GP005: rows on one side x rows on the other
+BIG_PRODUCT_ROWS = 10_000_000     # GX004 (error) / GX005: rows on one side x rows on the other
 MAX_PLAN_NODES = 200              # nodes returned in `plan`
 MAX_FINDINGS = 25
 ANALYZE_TIMEOUT_CAP = 300.0
@@ -194,7 +195,7 @@ def findings_from_plan(nodes: list[dict[str, Any]], engine_name: str, infos: dic
     for node in walk(nodes):
         op = node["op"]
         kids = node.get("children") or []
-        # GP001: a selective filter answered by reading the whole table
+        # GX001: a selective filter answered by reading the whole table
         if op in _SEQ and node.get("filter") and node.get("table"):
             total = _table_rows(node["table"], infos)
             if total is None and node.get("rows_removed") is not None and node.get("actual_rows") is not None:
@@ -211,10 +212,10 @@ def findings_from_plan(nodes: list[dict[str, Any]], engine_name: str, infos: dic
                     step = (f"Filter {node['table']} on the column it is sorted or partitioned by so whole row "
                             "groups are skipped, and select only the columns you need. An index only helps "
                             "DuckDB for lookups of a few rows.")
-                out.append(_finding("GP001", "warn", measured, node,
+                out.append(_finding("GX001", "warn", measured, node,
                                     f"Sequential scan of {node['table']} (about {total:,} rows) to keep about "
                                     f"{kept:,}: the filter {node['filter']} cannot use an index or skip data.", step))
-        # GP002: sorts and hashes that leave memory
+        # GX002: sorts and hashes that leave memory
         spilled = (str(node.get("sort_space") or "").lower() == "disk"
                    or str(node.get("sort_method") or "").lower().startswith("external")
                    or (node.get("hash_batches") or 0) > 1 or (node.get("disk_kb") or 0) > 0)
@@ -223,7 +224,7 @@ def findings_from_plan(nodes: list[dict[str, Any]], engine_name: str, infos: dic
         if spilled:
             what = "sort" if is_sort else "hash"
             size = node.get("sort_kb") or node.get("disk_kb")
-            out.append(_finding("GP002", "warn", "measured", node,
+            out.append(_finding("GX002", "warn", "measured", node,
                                 f"This {what} did not fit in memory and went to disk"
                                 + (f" ({size:,} kB)" if size else "") + ".",
                                 "Reduce the rows before this step (filter earlier, aggregate before joining, drop "
@@ -238,13 +239,13 @@ def findings_from_plan(nodes: list[dict[str, Any]], engine_name: str, infos: dic
                 why = (f"about {rows * width / 1024 / 1024:,.0f} MB against work_mem "
                        f"{work_mem_bytes / 1024 / 1024:,.0f} MB" if over_mem and width and work_mem_bytes
                        else f"about {rows:,} rows")
-                out.append(_finding("GP002", "info", "estimated", node,
+                out.append(_finding("GX002", "info", "estimated", node,
                                     f"This {'sort' if is_sort else 'hash'} is expected to be large ({why}) and may "
                                     "spill to disk.",
                                     "Reduce the rows before this step: filter earlier, aggregate before joining, or "
                                     "add LIMIT so the engine keeps only the top rows. Run with analyze=true (inside "
                                     "the budget) to measure it."))
-        # GP003: planner estimate far from reality
+        # GX003: planner estimate far from reality
         est, actual = node.get("est_rows"), node.get("actual_rows")
         # (a DuckDB scan without its own filter can be cut by a join filter pushed into it: not a misestimate)
         pushed = engine_name == "duckdb" and op in _SEQ and not node.get("filter")
@@ -258,10 +259,10 @@ def findings_from_plan(nodes: list[dict[str, Any]], engine_name: str, infos: dic
                         if engine_name == "postgres" else
                         "The planner guessed wrong here, so join order and estimates above this node are "
                         "unreliable: trust gulliver_rehearse over the estimate for this query.")
-                out.append(_finding("GP003", "warn", "measured", node,
+                out.append(_finding("GX003", "warn", "measured", node,
                                     f"{op}{where}: the planner expected about {est:,} rows, the run produced "
                                     f"{actual:,} ({ratio:,.0f}x off).", step, estimated_rows=est, actual_rows=actual))
-        # GP004 / GP005: joins
+        # GX004 / GX005: joins
         if len(kids) >= 2:
             left, right = _rows(kids[0]), _rows(kids[1])
             product = left * right if left is not None and right is not None else None
@@ -273,7 +274,7 @@ def findings_from_plan(nodes: list[dict[str, Any]], engine_name: str, infos: dic
             if cross:
                 big = product is not None and product >= BIG_PRODUCT_ROWS
                 if product is None or product > max(left or 0, right or 0):
-                    out.append(_finding("GP004", "error" if big else "info", measured, node,
+                    out.append(_finding("GX004", "error" if big else "info", measured, node,
                                         "Join without a condition: every row on one side is paired with every row "
                                         "on the other" + (f" (about {left:,} x {right:,} = {product:,} rows)."
                                                           if product is not None else "."),
@@ -282,7 +283,7 @@ def findings_from_plan(nodes: list[dict[str, Any]], engine_name: str, infos: dic
             elif (op in _DUCK_NL or (pg_loop and not inner_indexed)) and product is not None \
                     and product >= BIG_PRODUCT_ROWS:
                 cond = node.get("join_filter") or node.get("condition") or "a non-equality condition"
-                out.append(_finding("GP005", "warn", measured, node,
+                out.append(_finding("GX005", "warn", measured, node,
                                     f"Row-by-row join over two large inputs (about {left:,} x {right:,} "
                                     f"comparisons) on {cond}.",
                                     "Add an equality on a key both sides share and keep the range as an extra "
@@ -302,7 +303,7 @@ def _related(rule: str, lint_rules: set[str]) -> dict[str, Any] | None:
     if not options:
         return None
     hit = next((r for r in options if r in lint_rules), None)
-    if hit is None and rule not in ("GP004", "GP005"):
+    if hit is None and rule not in ("GX004", "GX005"):
         return None   # only name a lint rule that fired on this SQL, or the one that is about the same thing
     chosen = hit or options[0]
     return {"rule": chosen, "name": RULES.get(chosen, ""), "found_in_this_sql": hit is not None}
@@ -388,6 +389,8 @@ def explain(settings: Settings, sql: str, connection: str | None = None, analyze
     except ConfigError as exc:
         return _error(str(exc))
     except EngineError as exc:
+        if cancel.cancelled():   # the MCP client gave up: the engine was interrupted on purpose
+            return _error(cancel.MESSAGE, "Call again when the plan is needed.")
         return _error(_scrubbed(settings, connection, sql, exc),
                       "The engine rejected the SQL. Fix it (check table and column names with gulliver_inspect) "
                       "and try again.")
@@ -460,6 +463,10 @@ def _explain(settings: Settings, sql: str, connection: str | None, analyze: bool
                                  "estimates.")
             result["analyze"] = ask
         nodes = normalize(engine.name, raw) if raw is not None else []
+        masked = guard.mask_plan_text(settings, conn, list(walk(nodes)), _PLAN_TEXT)
+        if masked:
+            notes.append("Secret-shaped text in the plan (" + ", ".join(masked) + ") was masked by the result "
+                         "policy.")
         found = findings_from_plan(nodes, engine.name, info_dicts, analyzed,
                                    _work_mem(engine) if nodes and not analyzed else None)
         lint_rules = {f.rule for f in lint_found}
@@ -480,7 +487,7 @@ def _explain(settings: Settings, sql: str, connection: str | None, analyze: bool
                               if advice["history"].get("found") else
                               {"basis": "no observed cost for this query shape yet"})
             for f in found:   # the index that answers a scan finding goes into its next step
-                if f["rule"] == "GP001" and cand.get("ddl") and f["node"].get("table", "").lower().split(".")[-1] \
+                if f["rule"] == "GX001" and cand.get("ddl") and f["node"].get("table", "").lower().split(".")[-1] \
                         == cand["table"].lower().split(".")[-1] and "Suggested" not in f["next_step"]:
                     f["next_step"] += f" Suggested ({cand['evidence']}): {cand['ddl']}"
         result["indexes"] = advice

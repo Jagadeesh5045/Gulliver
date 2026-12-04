@@ -71,7 +71,7 @@ def pg_findings(doc, infos=None, analyzed=False, work_mem=None):
 
 def test_seq_scan_on_a_big_table_with_a_selective_filter():
     found = pg_findings(PG_SEQ_SCAN, {"orders": {"rows": 5_000_000}})
-    assert rules(found) == ["GP001"]
+    assert rules(found) == ["GX001"]
     f = found[0]
     assert f["node"]["op"] == "Seq Scan" and f["node"]["table"] == "orders" and f["evidence"] == "estimated"
     assert "index" in f["next_step"]
@@ -81,9 +81,9 @@ def test_seq_scan_on_a_big_table_with_a_selective_filter():
 def test_analyzed_plan_reports_spill_and_misestimate_as_measured():
     found = pg_findings(PG_ANALYZED, analyzed=True)
     by_rule = {f["rule"]: f for f in found}
-    assert set(by_rule) == {"GP002", "GP003"}
-    assert by_rule["GP002"]["evidence"] == "measured" and "104,320 kB" in by_rule["GP002"]["message"]
-    mis = by_rule["GP003"]
+    assert set(by_rule) == {"GX002", "GX003"}
+    assert by_rule["GX002"]["evidence"] == "measured" and "104,320 kB" in by_rule["GX002"]["message"]
+    mis = by_rule["GX003"]
     assert mis["node"]["table"] == "orders" and mis["estimated_rows"] == 500 and mis["actual_rows"] == 1_900_000
     assert "ANALYZE" in mis["next_step"]
 
@@ -93,15 +93,15 @@ def test_estimated_sort_over_work_mem_is_only_info():
                      "Plans": [{"Node Type": "Seq Scan", "Relation Name": "t", "Plan Rows": 3_000_000,
                                 "Plan Width": 100}]}}]
     found = pg_findings(doc, work_mem=4 * 1024 * 1024)
-    assert [(f["rule"], f["severity"], f["evidence"]) for f in found] == [("GP002", "info", "estimated")]
+    assert [(f["rule"], f["severity"], f["evidence"]) for f in found] == [("GX002", "info", "estimated")]
     assert pg_findings(doc, work_mem=1024**3) == []
 
 
 def test_nested_loop_cross_join_and_indexed_loop():
     loop = pg_findings(PG_NESTED_LOOPS)
-    assert rules(loop) == ["GP005"] and "a.ts < b.ts" in loop[0]["message"]
+    assert rules(loop) == ["GX005"] and "a.ts < b.ts" in loop[0]["message"]
     cross = pg_findings(PG_CROSS)
-    assert rules(cross) == ["GP004"] and cross[0]["severity"] == "error"
+    assert rules(cross) == ["GX004"] and cross[0]["severity"] == "error"
     assert pg_findings(PG_INDEXED_LOOP) == []           # the inner side is an index lookup: a healthy plan
 
 
@@ -119,9 +119,9 @@ def test_explain_does_not_execute_by_default(settings):
     assert out["status"] in ("ok", "warn") and out["executed"] is False
     assert "analyze" not in out and "not executed" in out["plan_source"]
     found = {f["rule"]: f for f in out["findings"]}
-    assert "GP005" in found
-    assert found["GP005"]["related_lint"]["rule"] == "GV008"
-    assert found["GP005"]["evidence"] == "estimated" and found["GP005"]["node"]["id"]
+    assert "GX005" in found
+    assert found["GX005"]["related_lint"]["rule"] == "GV008"
+    assert found["GX005"]["evidence"] == "estimated" and found["GX005"]["node"]["id"]
     assert out["plan"] and len(out["plan"]) <= plan.MAX_PLAN_NODES
     assert out["estimate"]["source"].startswith("duckdb")
     assert out["receipt_id"] and out["next_step"]
@@ -129,7 +129,7 @@ def test_explain_does_not_execute_by_default(settings):
 
 def test_explain_cross_join_is_gp004(settings):
     out = plan.explain(settings, "SELECT count(*) FROM events, users")
-    f = next(f for f in out["findings"] if f["rule"] == "GP004")
+    f = next(f for f in out["findings"] if f["rule"] == "GX004")
     assert f["severity"] == "error" and f["related_lint"] == {"rule": "GV003", "name": "cartesian-join",
                                                               "found_in_this_sql": True}
 
@@ -164,11 +164,11 @@ def test_analyze_never_runs_a_write_or_blocked_sql(settings):
 def test_explain_cli_json_and_text(demo_db, state, capsys):
     assert main(["--dsn", demo_db, "explain", "SELECT count(*) FROM events, users", "--json"]) == 2   # block
     out = json.loads(capsys.readouterr().out)
-    assert out["action"] == "explain" and "GP004" in rules(out["findings"])
+    assert out["action"] == "explain" and "GX004" in rules(out["findings"])
     sql = "SELECT count(*) FROM events e JOIN users u ON e.user_id < u.user_id"
     assert main(["--dsn", demo_db, "explain", sql]) == 0
     text = capsys.readouterr().out
-    assert "GP005" in text and "not executed" in text
+    assert "GX005" in text and "not executed" in text
 
 
 def test_engine_without_plan_support_says_so(settings, monkeypatch):

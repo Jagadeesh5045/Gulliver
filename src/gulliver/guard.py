@@ -504,6 +504,33 @@ def _mask_secrets_in_text(text: str, action: str, salt: bytes,
     return text, found
 
 
+def mask_plan_text(settings: Settings, conn: Connection, nodes: list[dict[str, Any]],
+                   keys: tuple[str, ...]) -> list[str]:
+    """Mask secret-shaped text (built-in shapes and the policy's own `secret` patterns) in the text fields of
+    plan nodes, in place: a plan quotes filter conditions, and those can hold literals. Returns the categories
+    found. Follows the connection's `secrets` action; `allow` and `warn` change nothing."""
+    policy = policy_for(conn)
+    if policy.secrets not in ("mask", "hash", "last4", "deny"):
+        return []
+    salt = _salt(settings) if policy.secrets in ("hash", "last4") else b""
+    found: list[str] = []
+
+    def clean(value: Any) -> Any:
+        if isinstance(value, str):
+            text, hits = _mask_secrets_in_text(value, policy.secrets, salt, policy.secret_shapes)
+            found.extend(hits)
+            return text
+        if isinstance(value, list):
+            return [clean(v) for v in value]
+        return value
+
+    for node in nodes:
+        for key in keys:
+            if node.get(key) is not None:
+                node[key] = clean(node[key])
+    return sorted(set(found))
+
+
 # -- the query side: which output columns are sensitive (preflight, lint GV014) ------------
 # Only these hide the value. SUM/AVG/MIN/MAX over a one-row group return it unchanged, so they do not count.
 _DESTROYS = (exp.Count, exp.ApproxDistinct, exp.Length, exp.Predicate, exp.Not, exp.Connector, exp.Exists)

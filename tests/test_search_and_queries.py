@@ -265,7 +265,7 @@ def test_query_over_cli_and_mcp(tmp_path, warehouse, capsys):
 def test_new_tools_over_mcp(tmp_path, warehouse):
     write_config(tmp_path, warehouse)
     out = call("gulliver_explain", {"sql": "SELECT count(*) FROM orders o JOIN order_items i ON o.order_id < i.item_id"})
-    assert out["action"] == "explain" and out["executed"] is False and "GP005" in [f["rule"] for f in out["findings"]]
+    assert out["action"] == "explain" and out["executed"] is False and "GX005" in [f["rule"] for f in out["findings"]]
     out = call("gulliver_profile", {"target": "orders", "columns": ["country", "amount"], "top_k": 1, "bins": 2})
     assert [c["name"] for c in out["columns"]] == ["country", "amount"] and out["rows"] == 5000
     out = call("gulliver_diff", {"left": "orders", "right": "select * replace (amount + 1 as amount) from orders",
