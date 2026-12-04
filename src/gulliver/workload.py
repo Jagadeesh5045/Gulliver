@@ -466,6 +466,15 @@ _FILE_COLUMNS = {
 
 def read_file(path: str, days: float) -> History:
     target = Path(path).expanduser()
+    if target.is_dir():
+        folder = path.rstrip("/\\") or path
+        example = f"{folder}/queries.csv"
+        raise SourceError(
+            _error(
+                f"{path} is a folder, not a file",
+                f"Give the path of a CSV or JSONL export, for example --file {example}.",
+            )
+        )
     if not target.is_file():
         raise SourceError(_error(f"File not found: {path}", "Give the path of a CSV or JSONL export."))
     try:
