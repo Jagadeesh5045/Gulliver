@@ -76,6 +76,10 @@ def _guard(fn, *args, **kwargs) -> dict[str, Any]:
     except ConfigError as exc:
         return {"status": "error", "error": str(exc),
                 "next_step": "Ask the human to fix gulliver.toml or the GULLIVER_* environment variables."}
+    except RecursionError:
+        from .sqlsafety import TOO_DEEP
+
+        return {"status": "error", "error": TOO_DEEP, "next_step": "Flatten the SQL and try again."}
     except Exception as exc:  # never crash the server on one bad call
         return {"status": "error", "error": f"{type(exc).__name__}: {exc}",
                 "next_step": "Report this error to the human; it is a Gulliver bug or an engine problem."}
@@ -271,6 +275,9 @@ def build_server(toolset: str | None = None) -> Any:
     _register_review_tool(server)
     native.install(server, _guard, _settings, toolset)  # resources, prompts, --toolset
     _stamp_identity(server)
+    from . import mcp_strict
+
+    mcp_strict.install(server)  # unknown arguments are refused; status error is isError
     return server
 
 
@@ -517,8 +524,10 @@ def _strip_titles(schema: Any) -> Any:
 
 
 def _flatten_nullable(schema: Any) -> Any:
-    """Gemini's function schema has no anyOf/null: turn `anyOf: [X, null]` into X."""
+    """Gemini's function schema has no anyOf/null: turn `anyOf: [X, null]` into X (and has no
+    additionalProperties)."""
     if isinstance(schema, dict):
+        schema = {k: v for k, v in schema.items() if k != "additionalProperties"}
         if "anyOf" in schema:
             options = [o for o in schema["anyOf"] if o.get("type") != "null"]
             if len(options) == 1:

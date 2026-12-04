@@ -91,6 +91,9 @@ class Engine(ABC):
     def close(self) -> None:  # pragma: no cover - trivial
         pass
 
+    def interrupt(self) -> None:
+        """Stop the query that is running now, from another thread. Engines that cannot do it do nothing."""
+
     def __enter__(self):
         return self
 

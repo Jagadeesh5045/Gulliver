@@ -12,6 +12,7 @@ from typing import Any
 import sqlglot
 from sqlglot import exp
 
+from .. import cancel
 from ..config import ConfigError, Connection
 from ..identifiers import parse_table_ref
 from .base import HEURISTIC, Engine, EngineError, Estimate, ExecResult, TableInfo
@@ -78,6 +79,9 @@ class DuckDBEngine(Engine):
             self.con.close()
         except Exception:  # pragma: no cover
             pass
+
+    def interrupt(self) -> None:
+        self.con.interrupt()
 
     # -- metadata ------------------------------------------------------------------
     def _columns(self, database: str, schema: str, table: str) -> list[dict[str, Any]]:
@@ -319,6 +323,8 @@ class DuckDBEngine(Engine):
             timer.start()
         start = time.perf_counter()
         try:
+            if cancel.cancelled():   # the client gave up before this query started
+                raise EngineError(cancel.MESSAGE)
             cursor = self.con.execute(sql)
             columns = [d[0] for d in (cursor.description or [])]
             preview: list[dict[str, Any]] = []
@@ -335,6 +341,8 @@ class DuckDBEngine(Engine):
         except Exception as exc:
             if timed_out["hit"]:
                 raise EngineError(f"Stopped after {timeout_s:.0f}s (runtime limit).") from exc
+            if cancel.cancelled():
+                raise EngineError(cancel.MESSAGE) from exc
             raise EngineError(_clean_error(exc)) from exc
         finally:
             if timer:
