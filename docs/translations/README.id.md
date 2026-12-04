@@ -1,5 +1,14 @@
 Versi asli — README berbahasa Inggris (sumber kebenaran): https://github.com/laaielichter/Gulliver/blob/main/README.md
 
+> **Baru di 0.5.0:** lima tool MCP baru, total 21. `gulliver_explain` membaca query plan sebagai temuan
+> (GX001-GX005) dan mengusulkan index, `gulliver_profile` menunjukkan isi sebuah kolom, `gulliver_query` menjalankan
+> query bernama yang disimpan manusia di `gulliver.toml`, `gulliver_test` menguji model dengan baris fixture CSV,
+> dan `gulliver_migration_lint` memeriksa DDL sebelum dijalankan (GM001-GM012). Juga: `diff --values` dan
+> `--profile`, `inspect --search`, dbt Jinja tanpa dbt (atau `--compiled`), lineage lewat `USING` dan
+> `NATURAL JOIN`, `lineage --format openlineage|mermaid`, pemeriksaan anomali terhadap riwayat check itu sendiri,
+> aturan proyek dbt GP001-GP004, serta pola kustom dan `deny_columns` untuk result guard.
+> Selengkapnya: [changelog](../../CHANGELOG.md) (bahasa Inggris).
+
 
 ## Mulai cepat (2 menit, tanpa warehouse)
 

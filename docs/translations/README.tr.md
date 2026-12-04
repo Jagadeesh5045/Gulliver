@@ -1,5 +1,14 @@
 Asıl kaynak İngilizce README'dir; bu çeviriyle çelişirse o geçerlidir: [README.md](../../README.md)
 
+> **0.5.0 ile gelenler:** beş yeni MCP aracı, toplam 21. `gulliver_explain` sorgu planını bulgular olarak okur
+> (GX001-GX005) ve indeks önerir, `gulliver_profile` bir sütunda ne olduğunu gösterir, `gulliver_query` bir insanın
+> `gulliver.toml` içine kaydettiği adlandırılmış sorguları çalıştırır, `gulliver_test` bir modeli CSV örnek
+> satırlarıyla sınar, `gulliver_migration_lint` ise DDL'i çalışmadan önce denetler (GM001-GM012). Ayrıca:
+> `diff --values` ve `--profile`, `inspect --search`, dbt kurulu olmadan dbt Jinja (ya da `--compiled`), `USING` ve
+> `NATURAL JOIN` üzerinden lineage, `lineage --format openlineage|mermaid`, kontrolün kendi geçmişine göre anomali
+> kontrolleri, dbt proje kuralları GP001-GP004 ve sonuç koruması için özel desenler ile `deny_columns`.
+> Ayrıntılar: [değişiklik günlüğü](../../CHANGELOG.md) (İngilizce).
+
 ## Hızlı başlangıç (2 dakika, veri ambarı gerekmez)
 
 Gulliver'ı ilk kez mi kullanıyorsun? Demo veritabanı üzerindeki [adım adım rehberle](../../docs/tutorial.md) başla (inspect → preflight → lint → fix → rehearse → run → receipt).

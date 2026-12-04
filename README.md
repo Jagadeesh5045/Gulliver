@@ -33,7 +33,19 @@ An open-source MCP server and CLI that gives AI agents a dress rehearsal for SQL
 
 <p align="center">Works with <b>Claude Code</b>, <b>Codex</b>, <b>Cursor</b>, <b>Gemini CLI</b>, Claude Desktop, VS Code, Windsurf and any MCP client, on <b>DuckDB</b>, <b>Postgres</b>, <b>BigQuery</b> and <b>Snowflake</b>.</p>
 
-> **New in 0.4.0:** data quality checks you define once in `gulliver.toml` and run in CI with
+> **New in 0.5.0:** five new MCP tools, 21 in total. `gulliver_explain` reads the query plan as findings
+> (GX001-GX005) and proposes indexes, `gulliver_profile` shows what a column holds, `gulliver_query` runs the named
+> queries a human saved in `gulliver.toml`, `gulliver_test` unit-tests a model on CSV fixtures, and
+> `gulliver_migration_lint` checks DDL before it runs (GM001-GM012). Also: `diff --values` and `--profile`,
+> `inspect --search`, dbt Jinja rendered without dbt (or `--compiled`), lineage through `USING` and `NATURAL JOIN`,
+> `lineage --format openlineage|mermaid`, anomaly checks over a check's own history, dbt project rules
+> GP001-GP004 and exposures in `impact` and `review`, and custom patterns and `deny_columns` for the result guard.
+> Fixed: the result guard and lint are fast on long cells and wide SELECTs, SQL can no longer read
+> `gulliver.toml` or secret files through DuckDB, table names that need quotes work, HTTP on a non-loopback host
+> needs a token, MCP tools refuse unknown arguments, and cancelling a call stops the DuckDB query. See the
+> [changelog](https://github.com/laaielichter/Gulliver/blob/main/CHANGELOG.md).
+>
+> **In 0.4.0:** data quality checks you define once in `gulliver.toml` and run in CI with
 > `gulliver check --all`, `gulliver lint --baseline` so an existing repo only sees new findings, `gulliver prune`,
 > `gulliver calibration`, `gulliver receipt --list`, column-level `gulliver diff`, lint rules GV016-GV018, and
 > refusal of bad budgets, unknown config keys and out-of-range flags instead of silently misreading them. See the
@@ -75,6 +87,10 @@ Gulliver sits between the agent and the warehouse:
 
 Every answer has a `status` and a `next_step`, so even small models know what to do next.
 
+In a warehouse with thousands of tables, `gulliver inspect --search TEXT` finds tables by part of a table or
+column name and returns names first, then more detail on request
+([docs/features/search.md](https://github.com/laaielichter/Gulliver/blob/main/docs/features/search.md)).
+
 Gulliver does not only say no. `gulliver_fix` **rewrites the SQL for the agent** and labels every change.
 `same` (exactly the same rows) is only claimed when Gulliver has checked the column types on the connection;
 everything else (`assumes`, `nulls`, `changes`) needs `mode=all` and says what may differ. With a connection it
@@ -100,11 +116,13 @@ And for the pipeline around the query (details in [Pipeline tools](#pipeline-too
 | `gulliver_diff` | "Does my refactored / migrated / incremental model return the same rows?" Key-based data diff inside the engine, also across engines. |
 | `gulliver_translate` | SQL between DuckDB, Postgres, BigQuery and Snowflake, with warnings and an optional preflight on the target. |
 | `gulliver_incremental` | A model rebuilds everything every run. Is incremental safe, what is the SQL / dbt config, and how many rows does it skip? |
-| `gulliver_check` | Data quality in one cheap scan: unique keys, not null, accepted values, ranges, freshness, row-count jumps. |
+| `gulliver_check` | Data quality in one cheap scan: unique keys, not null, accepted values, ranges, freshness, relationships, row-count jumps, and anomalies against the check's own history. |
 | `gulliver_top` | "Which repeated queries cost the most, and how do I fix them?" Query history grouped by shape, with same-rows fixes priced per month. |
 | `gulliver_review` | "Is this pull request safe to merge?" New lint, breaking changes, downstream impact and cost per month of the changed models. |
 | `gulliver_explain` | "Why is this query slow?" The query plan as findings (GX001-GX005) with a next step, plus index candidates labeled heuristic or confirmed. `EXPLAIN ANALYZE` only inside the budget gate. [Details](docs/features/explain.md) |
 | `gulliver_profile` | "What is in this column?" Null share, distinct count, min, max, top values and a histogram in one budget-checked scan, through the result guard. [Details](docs/features/profile.md) |
+| `gulliver_test` | "Does this model still return the right rows?" A unit test on CSV fixture rows in a private in-memory DuckDB: no connection, no cost. [Details](docs/features/model-tests.md) |
+| `gulliver_migration_lint` | "Is this migration safe to run?" DDL checked for locks, table rewrites and dropped or renamed columns (GM001-GM012), ranked by table size with a connection. [Details](docs/features/migrations.md) |
 | `gulliver_query` | Named queries a human defined in `gulliver.toml`, with typed parameters that are bound, never pasted. Still gated, with an estimate and a receipt. [Details](docs/features/queries.md) |
 
 ## Quick start (2 minutes, no warehouse needed)
@@ -251,7 +269,7 @@ measured in this repository. Open an issue if something here is wrong or out of 
 
 **MCP servers that let agents query databases**
 
-| | Gulliver 0.3 | cost-guard-mcp | Postgres MCP Pro | MCP Toolbox / BigQuery MCP | DBHub | Supabase MCP | Altimate Code |
+| | Gulliver 0.5 | cost-guard-mcp | Postgres MCP Pro | MCP Toolbox / BigQuery MCP | DBHub | Supabase MCP | Altimate Code |
 |---|---|---|---|---|---|---|---|
 | Cost estimate before running | ✓ labeled exact (BigQuery), upper bound (Snowflake), heuristic (DuckDB, Postgres) | ✓ labeled precise / upper bound / heuristic | EXPLAIN only | – (row and time limits) | – | – | FinOps history (Snowflake-first) |
 | Enforced budget | ✓ per query, day, bytes, runtime, agent, session | ✓ per call | time limit | – | rows, timeout | – | – |
@@ -261,7 +279,7 @@ measured in this repository. Open an issue if something here is wrong or out of 
 | How read-only is enforced | parser + function and file denylist (GS001-GS004), engine sandbox on DuckDB, read-only session | one read-only statement | read-only transaction + parser | read-only tool / IAM | keyword allowlist | a real read-only database user (strongest) | read-only mode |
 | Personal data / prompt injection in results | ✓ mask or flag, `untrusted` envelope, injection scan (patterns) | – | – | – | – | results wrapped with a warning | PII detection before running |
 | Loop and runaway detection | ✓ | – | – | – | – | – | – |
-| Index tuning, health checks | – | – | ✓ | Postgres observability tools | opt-in health check | – | – |
+| Index tuning, health checks | index candidates from the plan and the query history, tested as hypothetical indexes with hypopg on Postgres; no health checks | – | ✓ | Postgres observability tools | opt-in health check | – | – |
 | Lineage, data diff, drift, incremental, quality checks | ✓ | – | – | – | – | – | lineage and many more tools |
 | Engines | DuckDB, Postgres (tested in CI); BigQuery, Snowflake (beta, tested with fakes) | BigQuery, Snowflake, Databricks | Postgres | many | Postgres, MySQL, MariaDB, SQL Server, Oracle, SQLite | Supabase Postgres | about 10 warehouses |
 | Tool schema in the agent's context | 21 tools, 48.3 KB; `--toolset core` 15.3 KB | 4 tools | 9 tools | ≈19k tokens for 28 tools (measured by DBHub) | ≈1.4k tokens (its own claim) | ≈19k tokens (measured by DBHub) | 100+ tools |
@@ -269,7 +287,7 @@ measured in this repository. Open an issue if something here is wrong or out of 
 
 **SQL in CI and on pull requests**
 
-| | Gulliver 0.3 | SQLFluff | Squawk | dbt-costgate | Recce | Datafold |
+| | Gulliver 0.5 | SQLFluff | Squawk | dbt-costgate | Recce | Datafold |
 |---|---|---|---|---|---|---|
 | Knows table size, partitions and cost | ✓ with a connection | – | – | BigQuery bytes | – | – |
 | SARIF / PR annotations | ✓ SARIF, GitHub, GitLab, JUnit | ✓ SARIF, GitHub, GitLab | ✓ GitHub | Markdown comment | PR comment | PR comment |
@@ -281,7 +299,7 @@ measured in this repository. Open an issue if something here is wrong or out of 
 | Data diff | ✓ CLI, also across engines | – | – | – | ✓ two builds | ✓ |
 | Price | free | free | free | free | open source + paid cloud | paid |
 
-Where others are ahead today: Postgres MCP Pro does index tuning and health checks; a real read-only database
+Where others are ahead today: Postgres MCP Pro does health checks and more index tuning than Gulliver's index candidates; a real read-only database
 user (as Supabase uses) is a stronger guarantee than any parser; SQLFluff checks style and many more dialects;
 Recce and Datafold diff two real builds and Datafold follows lineage into BI tools; DBHub's tool schema is much
 smaller. Gulliver has no Databricks or ClickHouse engine yet, and BigQuery and Snowflake have only been tested
@@ -467,7 +485,10 @@ Changing raw.events.amount affects 4 model(s):
       country_report: revenue  <- fct_revenue.revenue
 ```
 
-Plain `*.sql` files and dbt models (`{{ ref() }}`, `{{ source() }}`, `{{ config() }}`, `{% if %}`) both work.
+Plain `*.sql` files and dbt models both work: dbt Jinja (`ref()`, `source()`, `var()`, `config()`, `{% set %}`,
+`{% if %}`, `{% for %}` and the project's own macros) is rendered by a small sandboxed renderer, without dbt, and
+`--compiled target/compiled` reads dbt's own compiled SQL instead
+([docs/features/dbt-jinja.md](https://github.com/laaielichter/Gulliver/blob/main/docs/features/dbt-jinja.md)).
 Columns used only in filters or joins are reported too, and `SELECT *` models are flagged because their shape
 follows the source. A column used only as a `USING (...)` or `NATURAL JOIN` key counts as used.
 `gulliver lineage --models models/` prints the whole graph, and `--format openlineage|mermaid` exports it as
@@ -500,6 +521,10 @@ hash, so it scales to billions of rows and costs about one scan per side. Only b
 (with a finer second pass when they are big) to list keys that are missing, extra or changed and which columns differ. MD5 is the same on
 every engine, so you can diff across engines; values are compared as text, so cast or round in your queries where
 engines format numbers or timestamps differently. Use it after a refactor, a migration or an incremental switch.
+
+`--values N` (0-20) adds the left and right values of the differing columns for up to N changed keys, and
+`--profile` compares a column profile of both sides (null share, distinct count, min, max). Both run as extra
+gated queries, and the values pass the result guard.
 
 Diff key samples join parts with `|`, escaping `~` as `~~` and embedded `|` as `~p`. Parts without these
 characters are unchanged. The same escaping keeps composite uniqueness checks from confusing distinct values.

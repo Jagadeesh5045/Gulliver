@@ -17,7 +17,7 @@ real table (DuckDB, BigQuery, Snowflake or Postgres), especially when you do not
 | `gulliver_rehearse` | `gulliver rehearse "SQL" --json` | run on 1%, 3%, 10% samples and predict the full run |
 | `gulliver_run` | `gulliver run "SQL" --json` | run the full query inside the budget |
 | `gulliver_receipt` | `gulliver receipt latest` | give the human proof of what happened |
-| `gulliver_impact` | `gulliver impact table.column --models DIR` | see which models and columns a change breaks |
+| `gulliver_impact` | `gulliver impact table.column --models DIR` | see which models and columns a change breaks; with a dbt manifest also the exposures (dashboards, apps) and their owners; `format: "openlineage"` or `"mermaid"` (CLI `gulliver lineage --format ...`) exports the graph |
 | `gulliver_drift` | `gulliver drift --models DIR` | see schema changes since the last snapshot and what they break |
 | `gulliver_diff` | `gulliver diff --left Q --right Q --key id` | prove two queries/tables return the same rows |
 | `gulliver_translate` | `gulliver translate SQL --to bigquery` | move SQL between DuckDB, Postgres, BigQuery, Snowflake |
@@ -70,7 +70,16 @@ Do not run the same query again and again. If `gulliver_run` returns `block` wit
 - Lint warning GV016 flags `ORDER BY RANDOM()` / `RAND()`, even with LIMIT. For random row sampling,
   consider `TABLESAMPLE` or DuckDB's `USING SAMPLE`; check the engine's sampling semantics first.
 
-- Before changing or dropping a column in a model or source: `gulliver_impact` with the models folder.
+- Before changing or dropping a column in a model or source: `gulliver_impact` with the models folder. A column
+  used only as a `USING (...)` or `NATURAL JOIN` key counts as used. dbt Jinja is rendered by a sandboxed renderer
+  without dbt; pass `compiled` (CLI `--compiled target/compiled`) to read dbt's own compiled SQL.
+- `gulliver_check` with `anomaly: true` (CLI `--anomaly`) also compares row count, NULL rates and freshness with
+  the check's own last runs; a value outside the band fails as `anomaly_volume`, `anomaly_null_rate` or
+  `anomaly_freshness`.
+- `gulliver_review` with the branch's dbt manifest (`manifest`) adds the dbt project rules GP001-GP004 (tests on
+  the model and its key, descriptions) and the exposures the change reaches.
+- A human can add value patterns (`[policy.patterns.<name>]`) and `deny_columns` in `gulliver.toml`; a denied
+  column is never returned, so leave it out of the output.
 - After refactoring a model, migrating it to another engine or making it incremental: `gulliver_diff` between the
   old and the new query with the key. Say "identical" only when `identical` is true.
 - Diff key samples join parts with `|`, escaping `~` as `~~` and embedded `|` as `~p`; ordinary keys stay unchanged.
