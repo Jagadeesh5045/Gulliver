@@ -375,6 +375,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-null", action="append", help="col=PCT: at most this %% of rows may be NULL (repeatable)")
     p.add_argument("--relationship", action="append", dest="relationships",
                    help="col=table.col or col=schema.table.col: every non-NULL value must exist there (repeatable)")
+    p.add_argument("--anomaly", action="store_true", default=None,
+                   help="Also compare row count, NULL rates and freshness with this check's own history "
+                        "(median/MAD band over the last runs in .gulliver/checks)")
     p.add_argument("--samples", type=int, choices=range(21), default=0,
                    help="Up to N offending values per failed unique/accepted/range/relationship check "
                         "(0-20; extra gated queries)")
@@ -658,7 +661,8 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
                                             unique=args.unique, not_null=args.not_null, accepted=args.accepted,
                                             ranges=args.ranges, fresh=args.fresh, min_rows=args.min_rows,
                                             max_change_pct=args.max_change, samples=args.samples,
-                                            max_null=args.max_null, relationships=args.relationships)
+                                            max_null=args.max_null, relationships=args.relationships,
+                                            anomaly=args.anomaly)
             return _emit(result, args.json)
         if args.command == "calibration":
             from .calibration import calibration, render_calibration

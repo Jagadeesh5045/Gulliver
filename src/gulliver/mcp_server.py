@@ -436,6 +436,12 @@ def _register_feature_tools(server: Any) -> None:
                                                                   "percent since the last check.", ge=0)] = None,
         samples: Annotated[int, Field(description="Up to N offending values per supported failed check. "
                                                  "Extra queries cost scans; values are guarded.", ge=0, le=20)] = 0,
+        anomaly: Annotated[bool | None, Field(description="true: also compare row count, NULL rates and freshness "
+                                                          "with this check's own earlier runs (median/MAD band); "
+                                                          "a value outside the band fails as anomaly_volume, "
+                                                          "anomaly_null_rate or anomaly_freshness. Needs 5 earlier "
+                                                          "runs; before that it reports learning. Omit to use "
+                                                          "the configured check's setting.")] = None,
     ) -> ToolResult:
         if not target and not name:
             return {"status": "error", "error": "gulliver_check needs a target table/query or a configured check name.",
@@ -443,7 +449,7 @@ def _register_feature_tools(server: Any) -> None:
         return _guard(features.check, target or name, name=name, connection=connection, where=where, unique=unique,
                       not_null=not_null, accepted=accepted, ranges=ranges, fresh=fresh, min_rows=min_rows,
                       max_change_pct=max_change_pct, samples=samples, max_null=max_null,
-                      relationships=relationships)
+                      relationships=relationships, anomaly=anomaly)
 
     @server.tool(name="gulliver_top", annotations=RUNS_QUERIES,
                  description="Workload review: the most expensive repeated queries (grouped by shape, literals "

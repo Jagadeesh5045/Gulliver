@@ -37,10 +37,10 @@ from sqlglot.dialects.dialect import Dialect
 from sqlglot.errors import SqlglotError
 from sqlglot.tokens import Token, TokenType
 
+from . import migrations as migration_rules
 from .config import ConfigError, find_config_file, read_config_file, table_section
 from .lineage import BLOCK_RE, COMMENT_RE, CONFIG_RE, EXPR_RE, REF_RE, SOURCE_RE, THIS_RE
 from .lint import RULES, SEVERITY_ORDER, Finding, lint
-from . import migrations as migration_rules
 from .migrations import RULES as MIGRATION_RULES
 from .sqlsafety import SYNTAX_ERROR_NEXT_STEP, classify, parse_error_reason
 
