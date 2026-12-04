@@ -54,7 +54,7 @@ An open-source MCP server and CLI that gives AI agents a dress rehearsal for SQL
 > Gulliver does the same with your data: it tries your query in Lilliput first, and only walks into Brobdingnag
 > when it knows what will happen there.
 
-Translations: [Türkçe](docs/translations/README.tr.md) · [Bahasa Indonesia](docs/translations/README.id.md)
+Translations: [Türkçe](docs/translations/README.tr.md) · [Bahasa Indonesia](docs/translations/README.id.md) · [తెలుగు](docs/translations/README.te.md)
 
 ## Why
 
