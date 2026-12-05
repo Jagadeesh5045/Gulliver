@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- Thanks to @tondad80-dev for the Czech translation (#296), to @gravion-ux for plain error/next lines in text mode (#227) and to @Dicka18 for the clear error when `--file` is a folder (#281).
+
 ## 0.6.1 - 2026-12-04
 
 ### Changed
