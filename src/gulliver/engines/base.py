@@ -20,6 +20,10 @@ class EngineError(RuntimeError):
     """A readable error from an engine (bad SQL, missing table, timeout...)."""
 
 
+class PlanNotSupported(EngineError):
+    """This engine has no query plan Gulliver can read (see plan.py)."""
+
+
 class MissingDriver(EngineError):
     """The optional Python driver for this engine is not installed."""
 
@@ -91,6 +95,9 @@ class Engine(ABC):
     def close(self) -> None:  # pragma: no cover - trivial
         pass
 
+    def interrupt(self) -> None:
+        """Stop the query that is running now, from another thread. Engines that cannot do it do nothing."""
+
     def __enter__(self):
         return self
 
@@ -110,6 +117,15 @@ class Engine(ABC):
     @abstractmethod
     def estimate(self, sql: str) -> Estimate:
         """Estimate bytes, rows and cost without running the query."""
+
+    def plan(self, sql: str, analyze: bool = False, timeout_s: float | None = None) -> Any:
+        """The engine's own query plan (EXPLAIN) for plan.py. analyze=True RUNS the query (EXPLAIN ANALYZE):
+        callers must pass the budget gate first. Engines without a readable plan raise PlanNotSupported."""
+        raise PlanNotSupported(f"{self.name} has no query plan that Gulliver reads; the estimate still applies.")
+
+    def estimate_from_plan(self, plan: Any) -> Estimate:
+        """The Estimate that `estimate()` derives from a plan returned by `plan()` (so EXPLAIN runs once)."""
+        raise PlanNotSupported(f"{self.name} has no query plan that Gulliver reads.")
 
     @abstractmethod
     def execute(self, sql: str, preview_rows: int, timeout_s: float | None = None,
@@ -172,6 +188,10 @@ class Engine(ABC):
     def query_columns(self, sql: str) -> list[str]:
         """Output column names of a query without reading data."""
         return self.execute(f"SELECT * FROM ({sql}) AS gv_q LIMIT 0", preview_rows=0).columns
+
+    def query_column_types(self, sql: str) -> dict[str, str] | None:
+        """Lower-cased output column name -> type name of a query, or None when the engine cannot say cheaply."""
+        return None
 
     def describe(self) -> dict[str, Any]:
         return {"engine": self.name, "dialect": self.dialect, "billed": self.billed, "read_only": self.read_only}

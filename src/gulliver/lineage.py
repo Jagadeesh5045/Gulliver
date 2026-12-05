@@ -40,6 +40,8 @@ class Model:
     columns: dict[str, set[tuple[str, str]]] = field(default_factory=dict)
     star_from: set[str] = field(default_factory=set)
     error: str | None = None
+    # (table, column) pairs a join reads without naming the table: USING (...) and NATURAL JOIN keys
+    join_uses: set[tuple[str, str]] = field(default_factory=set)
 
     def summary(self) -> dict[str, Any]:
         out: dict[str, Any] = {"name": self.name, "upstream": sorted(self.tables),
@@ -53,8 +55,23 @@ class Model:
         return out
 
 
-def render(text: str, model_name: str = "this") -> tuple[str, set[str], set[str]]:
-    """Strip the Jinja that dbt models use, keep the SQL. Returns (sql, refs, sources)."""
+def render(text: str, model_name: str = "this", path: str | None = None) -> tuple[str, set[str], set[str]]:
+    """Render the Jinja that dbt models use, keep the SQL. Returns (sql, refs, sources).
+
+    The sandboxed renderer (jinja_lite) handles var(), {% set %}, {% if %}, {% for %} and project macros
+    (`path` says where the model lives, to find dbt_project.yml). Jinja outside that subset is stripped,
+    as before."""
+    if "{{" in text or "{%" in text:
+        from .dbt_render import render_model
+
+        result = render_model(text, model_name, path)
+        if result is not None:
+            return result.text.strip().rstrip(";"), result.refs, result.sources
+    return _strip_jinja(text, model_name)
+
+
+def _strip_jinja(text: str, model_name: str = "this") -> tuple[str, set[str], set[str]]:
+    """The older shim: resolve ref/source/this, drop every other tag, NULL for every other expression."""
     refs: set[str] = set()
     sources: set[str] = set()
 
@@ -90,7 +107,9 @@ class ModelEncodingError(ValueError):
         self.next_step = next_step
 
 
-def load_models(models_dir: str | None = None, manifest: str | None = None) -> dict[str, Model]:
+def load_models(models_dir: str | None = None, manifest: str | None = None,
+                compiled: str | None = None) -> dict[str, Model]:
+    """`compiled`: dbt's target/compiled folder; a model with a compiled file there is read from it."""
     models: dict[str, Model] = {}
     if manifest:
         data = json.loads(Path(manifest).read_text(encoding="utf-8"))
@@ -122,7 +141,14 @@ def load_models(models_dir: str | None = None, manifest: str | None = None) -> d
                 bad = exc.object[exc.start]
                 raise ModelEncodingError(
                     f"{path} is not UTF-8 text (byte {bad:#x} at position {exc.start})") from None
-            sql, refs, sources = render(text, name)
+            from . import dbt_render, jinja_lite
+
+            if jinja_lite.only_macros(text):   # a macro file is not a model
+                continue
+            sql, refs, sources = render(text, name, str(path))
+            compiled_sql = dbt_render.read_compiled(compiled, path)
+            if compiled_sql is not None:
+                sql = compiled_sql.strip().rstrip(";")
             models[name] = Model(name=name, sql=sql, path=str(path.relative_to(root)), refs=refs, sources=sources)
     return models
 
@@ -195,6 +221,7 @@ def build(models: dict[str, Model], dialect: str = "duckdb",
             model.columns[out_col.lower()] = leaves
         known[name] = {c: "UNKNOWN" for c in model.columns if c != "*"}
 
+    _mark_join_uses(models, known, dialect)  # USING / NATURAL JOIN keys (see the end of this file)
     edges = sorted({(up, m.name) for m in models.values() for up in m.tables})
     return {"models": len(models), "edges": [{"from": a, "to": b} for a, b in edges], "order": order,
             "cycles": cyclic, "errors": {m.name: m.error for m in models.values() if m.error}}
@@ -273,6 +300,8 @@ def impact(models: dict[str, Model], targets: list[tuple[str, str]], tables_only
 
 
 def _uses_column(model: Model, table: str, column: str) -> bool:
+    if any(_table_matches(t, table) and c in (column, NATURAL_UNKNOWN) for t, c in model.join_uses):
+        return True
     try:
         tree = sqlglot.parse_one(model.sql)
     except SqlglotError:
@@ -328,3 +357,67 @@ def compare(old: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
                 changes.append({"table": name, "change": "row_count", "from": orows, "to": nrows,
                                 "percent": round(pct, 1)})
     return {"tables_added": added, "tables_removed": removed, "changes": changes}
+
+
+# -- join keys that name no table: USING (...) and NATURAL JOIN ------------------------------------
+NATURAL_UNKNOWN = "*natural"  # a NATURAL JOIN whose common columns are not known: any column may be a key
+
+
+def _side_columns(side: exp.Expression, ctes: dict[str, exp.Expression],
+                  known: dict[str, dict[str, str]]) -> set[str] | None:
+    """The column names of one side of a join, or None when they are not known."""
+    query: exp.Expression | None = None
+    if isinstance(side, exp.Subquery):
+        query = side.this
+    elif isinstance(side, exp.Table) and isinstance(side.this, exp.Identifier):
+        name = table_name(side)
+        if name in ctes:
+            query = ctes[name]
+        else:
+            cols = next((c for t, c in known.items() if _table_matches(t, name)), None)
+            return {c.lower() for c in cols} if cols else None
+    if query is None:
+        return None
+    names = [n.lower() for n in getattr(query, "named_selects", [])]
+    return set(names) if names and "*" not in names else None
+
+
+def _join_uses(tree: exp.Expression, known: dict[str, dict[str, str]]) -> set[tuple[str, str]]:
+    """(base table, column) for every USING column and every NATURAL JOIN common column, on both sides."""
+    ctes = {c.alias_or_name.lower(): c.this for c in tree.find_all(exp.CTE)}
+    uses: set[tuple[str, str]] = set()
+    for select in tree.find_all(exp.Select):
+        source = select.args.get("from") or select.args.get("from_")
+        sides: list[exp.Expression] = [source.this] if source is not None and source.this is not None else []
+        for join in select.args.get("joins") or []:
+            left, right = list(sides), join.this
+            sides.append(right)
+            using = [i.name.lower() for i in join.args.get("using") or [] if getattr(i, "name", "")]
+            natural = str(join.args.get("method") or "").upper() == "NATURAL"
+            if not using and not natural:
+                continue
+            bases = [(s, table_name(s)) for s in [*left, right]
+                     if isinstance(s, exp.Table) and isinstance(s.this, exp.Identifier) and table_name(s) not in ctes]
+            if using:
+                uses.update((name, col) for _, name in bases for col in using)
+                continue
+            right_cols = _side_columns(right, ctes, known)
+            left_cols = [_side_columns(s, ctes, known) for s in left]
+            if right_cols is None or not left_cols or any(c is None for c in left_cols):
+                uses.update((name, NATURAL_UNKNOWN) for _, name in bases)
+                continue
+            common = right_cols & set().union(*[c for c in left_cols if c])
+            for side, name in bases:
+                own = _side_columns(side, ctes, known) or set()
+                uses.update((name, col) for col in common & own)
+    return uses
+
+
+def _mark_join_uses(models: dict[str, Model], known: dict[str, dict[str, str]], dialect: str) -> None:
+    for model in models.values():
+        if model.error and model.error.startswith("parse error"):
+            continue
+        try:
+            model.join_uses = _join_uses(sqlglot.parse_one(model.sql, read=dialect), known)
+        except SqlglotError:
+            continue

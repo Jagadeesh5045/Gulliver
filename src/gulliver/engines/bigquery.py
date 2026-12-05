@@ -17,6 +17,7 @@ import time
 from typing import Any
 
 from ..config import Connection
+from ..identifiers import parse_table_ref
 from .base import EXACT, Engine, EngineError, Estimate, ExecResult, MissingDriver, TableInfo
 
 TIB = 1024**4
@@ -87,7 +88,10 @@ class BigQueryEngine(Engine):
         return tables[:limit]
 
     def table_info(self, ref: str) -> TableInfo | None:
-        clean = ref.strip("`")
+        parsed = parse_table_ref(ref, "bigquery")
+        if parsed is None or parsed.is_function:
+            return None
+        clean = ".".join(p for p in parsed.parts() if p)   # project.dataset.table, without the backticks
         try:
             table = self.client.get_table(clean)
         except Exception:

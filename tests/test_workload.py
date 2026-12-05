@@ -151,6 +151,25 @@ def test_non_utf8_file_names_the_byte_and_says_to_save_as_utf8(settings, tmp_pat
     assert data["next_step"] == r["next_step"]
 
 
+def test_folder_and_missing_file_errors_as_json(settings, tmp_path, demo_db, capsys):
+    folder = tmp_path / "exports"
+    folder.mkdir()
+    assert main(["--dsn", demo_db, "top", "--file", str(folder), "--json"]) == 1
+    data = json.loads(capsys.readouterr().out)
+    assert data["status"] == "error"
+    assert data["error"] == f"{folder} is a folder, not a file"
+    assert data["next_step"] == (
+        f"Give the path of a CSV or JSONL export, for example --file {folder}/queries.csv."
+    )
+
+    missing = tmp_path / "missing.csv"
+    assert main(["--dsn", demo_db, "top", "--file", str(missing), "--json"]) == 1
+    missing_data = json.loads(capsys.readouterr().out)
+    assert missing_data["status"] == "error"
+    assert missing_data["error"] == f"File not found: {missing}"
+    assert missing_data["next_step"] == "Give the path of a CSV or JSONL export."
+
+
 def test_file_rows_with_infinite_numbers_are_skipped(settings, tmp_path):
     path = tmp_path / "inf.csv"
     path.write_text("query,calls,bytes,cost_usd\nSELECT 1,inf,1,1\nSELECT 2,1,1,nan\nSELECT 3,1,1,1\n",

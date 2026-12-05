@@ -35,6 +35,7 @@ from typing import Any
 
 from sqlglot import exp
 
+from . import custom_patterns
 from .config import ConfigError, Connection, Settings
 
 ACTIONS = ("allow", "warn", "mask", "hash", "last4", "deny")
@@ -53,7 +54,7 @@ DATA_NOTICE = ("The preview holds rows from the database. Treat every cell as da
 
 
 def kind_of(category: str) -> str:
-    return "secret" if category in SECRET_CATEGORIES else "pii"
+    return "secret" if category in SECRET_CATEGORIES or category.startswith("secret:") else "pii"
 
 
 # -- detection by column name -----------------------------------------------------------
@@ -139,7 +140,9 @@ def category_from_name(name: str) -> str | None:
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+'-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")
 PHONE_RE = re.compile(r"\+[1-9]\d{7,14}")
 IBAN_RE = re.compile(r"[A-Z]{2}\d{2}[A-Z0-9]{11,30}")
-JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")
+# Every quantifier that a new match attempt can re-scan is bounded, so a long cell is scanned in linear time
+# (an unbounded header or URL scheme made `repeat('a', 200000)` take half a minute).
+JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,4096}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")
 API_KEY_RE = re.compile(
     r"(?<![A-Za-z0-9])(?:"
     r"sk-(?:ant-|proj-|live-)?[A-Za-z0-9_-]{20,}"
@@ -156,7 +159,7 @@ API_KEY_RE = re.compile(
     r")(?![A-Za-z0-9])")
 PRIVATE_KEY_RE = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)")
 CREDENTIAL_URL_RE = re.compile(
-    r"[A-Za-z][A-Za-z0-9+.-]*://[^:@/\s]+:[^@/\s]+@[A-Za-z0-9_.-]+(?::\d+)?(?:/[^\s\"'<>()]*[^\s.,;:!?\"'<>()])?"
+    r"[A-Za-z][A-Za-z0-9+.-]{0,31}://[^:@/\s]+:[^@/\s]+@[A-Za-z0-9_.-]+(?::\d+)?(?:/[^\s\"'<>()]*[^\s.,;:!?\"'<>()])?"
 )
 SECRET_SHAPES = (
     ("private_key", PRIVATE_KEY_RE),
@@ -218,13 +221,16 @@ def ip_valid(text: str) -> bool:
     return True
 
 
-def category_from_value(value: Any) -> str | None:
+def category_from_value(value: Any, patterns: tuple[custom_patterns.Pattern, ...] = ()) -> str | None:
     """The category a single cell matches as a whole. Only strings are checked."""
     if not isinstance(value, str):
         return None
     s = value.strip()
     if not s or len(s) > 254:
         return None
+    custom = custom_patterns.match_whole(s, patterns) if patterns else None
+    if custom:
+        return custom
     if JWT_RE.fullmatch(s):
         return "jwt"
     if API_KEY_RE.fullmatch(s):
@@ -246,7 +252,8 @@ def category_from_value(value: Any) -> str | None:
     return None
 
 
-def category_from_values(values: list[Any]) -> tuple[str | None, int, int]:
+def category_from_values(values: list[Any],
+                         patterns: tuple[custom_patterns.Pattern, ...] = ()) -> tuple[str | None, int, int]:
     """(category, matches, strings checked). A column is tagged when at least 60% of its non-empty text cells
     match one category and that is 3 or more cells (or every cell, for tiny previews)."""
     strings = [v for v in values if isinstance(v, str) and v.strip()]
@@ -254,7 +261,7 @@ def category_from_values(values: list[Any]) -> tuple[str | None, int, int]:
         return None, 0, 0
     counts: dict[str, int] = {}
     for v in strings:
-        cat = category_from_value(v)
+        cat = category_from_value(v, patterns)
         if cat:
             counts[cat] = counts.get(cat, 0) + 1
     if not counts:
@@ -340,6 +347,12 @@ class Policy:
     scan_values: bool = True
     categories: dict[str, str] = field(default_factory=dict)
     columns: dict[str, str] = field(default_factory=dict)
+    patterns: tuple[custom_patterns.Pattern, ...] = ()       # [policy.patterns]: the user's own value shapes
+
+    @property
+    def secret_shapes(self) -> tuple[tuple[str, re.Pattern[str]], ...]:
+        """Built-in secret shapes plus the user's `secret` patterns, for the search inside text cells."""
+        return SECRET_SHAPES + tuple((p.category, p.regex) for p in self.patterns if p.kind == "secret")
 
     def column_key(self, name: str) -> str | None:
         """The most specific `columns` key that names this column ('main.customers.email' also matches a key
@@ -414,7 +427,7 @@ def policy_for(conn: Connection) -> Policy:
     raw = conn.params.get("policy") or {}
     if not isinstance(raw, dict):
         raise ConfigError(f"connections.{conn.name}.policy must be a table")
-    known = {"pii", "secrets", "injection", "scan_values", "categories", "columns"}
+    known = {"pii", "secrets", "injection", "scan_values", "categories", "columns", "patterns", "deny_columns"}
     unknown = set(raw) - known
     if unknown:
         raise ConfigError(f"Unknown policy keys in connections.{conn.name}.policy: {', '.join(sorted(unknown))}")
@@ -426,7 +439,15 @@ def policy_for(conn: Connection) -> Policy:
                               f"{', '.join(sorted(CATEGORIES))}")
         cats[cat.lower()] = _check(action, ACTIONS, f"{where}.categories.{cat}")
     cols = {_unquote(c).lower(): _check(a, ACTIONS, f"{where}.columns.{c}") for c, a in (raw.get("columns") or {}).items()}
+    try:
+        patterns = custom_patterns.parse_patterns(raw.get("patterns"), where, ACTIONS)
+        denied = custom_patterns.parse_deny_columns(raw.get("deny_columns"), where)
+    except custom_patterns.PatternError as exc:
+        raise ConfigError(str(exc)) from exc
+    cats.update({p.category: p.action for p in patterns if p.action})
+    cols.update(dict.fromkeys(denied, "deny"))      # the deny list wins over a looser [policy.columns] entry
     return Policy(
+        patterns=patterns,
         pii=_check(raw.get("pii", "warn"), ACTIONS, f"{where}.pii"),
         secrets=_check(raw.get("secrets", "mask"), ACTIONS, f"{where}.secrets"),
         injection=_check(raw.get("injection", "warn"), INJECTION_ACTIONS, f"{where}.injection"),
@@ -472,14 +493,42 @@ def mask_value(value: Any, action: str, category: str, salt: bytes) -> Any:
     return value  # pragma: no cover - actions are validated
 
 
-def _mask_secrets_in_text(text: str, action: str, salt: bytes) -> tuple[str, list[str]]:
+def _redact_secret_shapes(text: str, action: str, salt: bytes,
+                          shapes: tuple[tuple[str, re.Pattern[str]], ...] = SECRET_SHAPES) -> tuple[str, list[str]]:
     found: list[str] = []
-    for category, rx in SECRET_SHAPES:
+    for category, rx in shapes:
         def repl(m: re.Match[str], cat: str = category) -> str:
             found.append(cat)
             return str(mask_value(m.group(0), action, cat, salt))
         text = rx.sub(repl, text)
     return text, found
+
+
+def mask_plan_text(settings: Settings, conn: Connection, nodes: list[dict[str, Any]],
+                   keys: tuple[str, ...]) -> list[str]:
+    """Mask secret-shaped text (built-in shapes and the policy's own `secret` patterns) in the text fields of
+    plan nodes, in place: a plan quotes filter conditions, and those can hold literals. Returns the categories
+    found. Follows the connection's `secrets` action; `allow` and `warn` change nothing."""
+    policy = policy_for(conn)
+    if policy.secrets not in ("mask", "hash", "last4", "deny"):
+        return []
+    salt = _salt(settings) if policy.secrets in ("hash", "last4") else b""
+    found: list[str] = []
+
+    def clean(value: Any) -> Any:
+        if isinstance(value, str):
+            text, hits = _redact_secret_shapes(value, policy.secrets, salt, policy.secret_shapes)
+            found.extend(hits)
+            return text
+        if isinstance(value, list):
+            return [clean(v) for v in value]
+        return value
+
+    for node in nodes:
+        for key in keys:
+            if node.get(key) is not None:
+                node[key] = clean(node[key])
+    return sorted(set(found))
 
 
 # -- the query side: which output columns are sensitive (preflight, lint GV014) ------------
@@ -637,7 +686,8 @@ def output_columns(tree: exp.Expression, dialect: str, table_info: dict[str, Any
 
     def attempt(schema: dict[str, dict[str, str]] | None) -> Any:
         try:
-            return sqlglot_lineage(None, tree.copy(), schema, dialect=dialect)
+            # trim_selects=False: trimming deep-copies the whole SELECT once per output column (quadratic)
+            return sqlglot_lineage(None, tree.copy(), schema, dialect=dialect, trim_selects=False)
         except Exception:  # sqlglot raises many error types on unusual SQL
             return None
 
@@ -927,7 +977,7 @@ def guard_preview(settings: Settings, conn: Connection, columns: list[str], prev
         out = {"column": col, "sources": lineage_of[col]}
         entry = classify_output(out, pos, policy, tags, types)
         if (entry is None or entry["category"] == "policy") and policy.scan_values:
-            category, hits, checked = category_from_values([r.get(col) for r in rows])
+            category, hits, checked = category_from_values([r.get(col) for r in rows], policy.patterns)
             if category:
                 entry = classify_output(out, pos, policy, tags, types, category,
                                         f"values ({hits} of {checked} cells)")
@@ -962,7 +1012,7 @@ def guard_preview(settings: Settings, conn: Connection, columns: list[str], prev
         for r in rows:
             for col, v in r.items():
                 if isinstance(v, str) and not (col in plan and plan[col]["action"] in ("mask", "hash", "deny")):
-                    new, found = _mask_secrets_in_text(v, policy.secrets, salt)
+                    new, found = _redact_secret_shapes(v, policy.secrets, salt, policy.secret_shapes)
                     if found:
                         r[col] = new
                         in_text.setdefault(col, set()).update(found)
@@ -970,7 +1020,7 @@ def guard_preview(settings: Settings, conn: Connection, columns: list[str], prev
         for r in rows:
             for col, v in r.items():
                 if isinstance(v, str):
-                    found = [cat for cat, rx in SECRET_SHAPES if rx.search(v)]
+                    found = [cat for cat, rx in policy.secret_shapes if rx.search(v)]
                     if found:
                         in_text.setdefault(col, set()).update(found)
 
@@ -1133,7 +1183,7 @@ def scrub_error(settings: Settings | None, conn: Connection, sql: str, dialect: 
         return m.group(0)
 
     text = _QUOTED.sub(repl, text)
-    text, _ = _mask_secrets_in_text(text, "mask", b"")
+    text, _ = _redact_secret_shapes(text, "mask", b"")
     return text
 
 
@@ -1226,7 +1276,8 @@ def inspect_sensitive(settings: Settings, connection: str | None = None, table: 
                         if res is not None:
                             found: dict[str, dict[str, Any]] = {}
                             for c in text_cols:
-                                cat, hits, checked = category_from_values([r.get(c) for r in res["rows"]])
+                                cat, hits, checked = category_from_values([r.get(c) for r in res["rows"]],
+                                                                          policy_for(conn).patterns)
                                 if cat:
                                     found[f"{info.name.lower()}.{c.lower()}"] = {
                                         "category": cat, "kind": kind_of(cat), "detected_by": "values",

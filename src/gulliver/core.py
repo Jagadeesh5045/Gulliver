@@ -12,7 +12,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any
 
-from . import __version__, guard
+from . import __version__, cancel, guard
 from .config import ConfigError, Connection, Settings
 from .engines import Engine, EngineError, TableInfo, dialect_for, get_engine
 from .extrapolate import BANDS, Fit, fit_power_law, overall_confidence
@@ -37,10 +37,17 @@ WORKFLOW = ("1 gulliver_inspect (what is big?)  2 gulliver_preflight (cost + lin
 @contextmanager
 def _engine(settings: Settings, connection: str | None, read_only: bool = True) -> Iterator[tuple[Connection, Engine]]:
     conn = settings.connection(connection)
+    token = cancel.current()   # set by the MCP server for calls a client can cancel
+    if token is not None and token.cancelled:
+        raise EngineError(cancel.MESSAGE)
     engine = get_engine(conn, read_only=read_only)
+    if token is not None:
+        token.attach(engine)
     try:
         yield conn, engine
     finally:
+        if token is not None:
+            token.detach(engine)
         engine.close()
 
 

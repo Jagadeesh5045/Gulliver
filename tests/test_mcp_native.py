@@ -427,7 +427,7 @@ def test_prompts_list_and_get(demo_db, state, monkeypatch):
             return names, {k: v.messages[0].content.text for k, v in got.items()}
 
     names, texts = asyncio.run(go(build_server()))
-    assert names == {"safe-query-loop", "refactor-and-prove", "make-incremental"}
+    assert names == {"safe-query-loop", "refactor-and-prove", "make-incremental", "verified-answer"}
     assert "Buyers per country?" in texts["loop"] and "gulliver_preflight" in texts["loop"]
     assert "key = country" in texts["refactor"] and "identical: true" in texts["refactor"]
     assert "time_column = ts" in texts["inc"]

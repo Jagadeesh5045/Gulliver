@@ -12,7 +12,9 @@ from typing import Any
 import sqlglot
 from sqlglot import exp
 
+from .. import cancel
 from ..config import ConfigError, Connection
+from ..identifiers import parse_table_ref
 from .base import HEURISTIC, Engine, EngineError, Estimate, ExecResult, TableInfo
 
 TYPE_BYTES = {
@@ -78,6 +80,9 @@ class DuckDBEngine(Engine):
         except Exception:  # pragma: no cover
             pass
 
+    def interrupt(self) -> None:
+        self.con.interrupt()
+
     # -- metadata ------------------------------------------------------------------
     def _columns(self, database: str, schema: str, table: str) -> list[dict[str, Any]]:
         rows = self.con.execute(
@@ -111,15 +116,13 @@ class DuckDBEngine(Engine):
         return out[:limit]
 
     def table_info(self, ref: str) -> TableInfo | None:
-        try:
-            node = sqlglot.parse_one(f"SELECT * FROM {ref}", read="duckdb").find(exp.Table)
-        except sqlglot.errors.ParseError:
+        parsed = parse_table_ref(ref, "duckdb")
+        if parsed is None:
             return None
-        if node is None:
-            return None
-        if not isinstance(node.this, exp.Identifier):
+        node = parsed.node
+        if parsed.is_function:
             return self._file_info(node, ref)
-        name, schema, catalog = node.name, node.db or None, node.catalog or None
+        catalog, schema, name = parsed.parts()
         query = ("SELECT database_name, schema_name, table_name, estimated_size FROM duckdb_tables() "
                  "WHERE lower(table_name) = lower(?)")
         params: list[Any] = [name]
@@ -131,19 +134,32 @@ class DuckDBEngine(Engine):
             params.append(catalog)
         row = self.con.execute(query + " LIMIT 1", params).fetchone()
         if row is None:
-            return None
+            return self._view_info(ref, catalog, schema, name)
         info = self._table_from_row(*row)
         info.name = ref
         return info
 
+    def _view_info(self, ref: str, catalog: str | None, schema: str | None, name: str) -> TableInfo | None:
+        query = ("SELECT database_name, schema_name, view_name FROM duckdb_views() "
+                 "WHERE NOT internal AND lower(view_name) = lower(?)")
+        params: list[Any] = [name]
+        if schema:
+            query += " AND lower(schema_name) = lower(?)"
+            params.append(schema)
+        if catalog:
+            query += " AND lower(database_name) = lower(?)"
+            params.append(catalog)
+        row = self.con.execute(query + " LIMIT 1", params).fetchone()
+        if row is None:
+            return None
+        return TableInfo(name=ref, kind="view", columns=self._columns(*row), notes=["views have no stored size"])
+
     def view_sources(self, ref: str) -> list[str] | None:
         """The tables a view reads (from its definition), or None when ref is not a view."""
-        try:
-            node = sqlglot.parse_one(f"SELECT * FROM {ref}", read="duckdb").find(exp.Table)
-        except sqlglot.errors.ParseError:
+        parsed = parse_table_ref(ref, "duckdb")
+        if parsed is None or parsed.is_function:
             return None
-        if node is None or not isinstance(node.this, exp.Identifier):
-            return None
+        node = parsed.node
         query = "SELECT sql FROM duckdb_views() WHERE NOT internal AND lower(view_name) = lower(?)"
         params: list[Any] = [node.name]
         if node.db:
@@ -251,8 +267,32 @@ class DuckDBEngine(Engine):
             return []
         return plan if isinstance(plan, list) else [plan]
 
+    def plan(self, sql: str, analyze: bool = False, timeout_s: float | None = None) -> Any:
+        """EXPLAIN (FORMAT JSON). analyze=True runs the query: the caller passes the budget gate first."""
+        if not analyze:
+            return self._plan(sql)
+        timer = None
+        if timeout_s:
+            timer = threading.Timer(timeout_s, self.con.interrupt)
+            timer.daemon = True
+            timer.start()
+        try:
+            row = self.con.execute(f"EXPLAIN (ANALYZE, FORMAT JSON) {sql}").fetchall()
+        except Exception as exc:
+            raise EngineError(_clean_error(exc)) from exc
+        finally:
+            if timer:
+                timer.cancel()
+        text = row[0][1] if row and len(row[0]) > 1 else "{}"
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError:
+            return {}
+
     def estimate(self, sql: str) -> Estimate:
-        plan = self._plan(sql)
+        return self.estimate_from_plan(self._plan(sql))
+
+    def estimate_from_plan(self, plan: Any) -> Estimate:
         root_rows = _first_cardinality(plan)
         scanned = 0
         notes: list[str] = []
@@ -307,6 +347,8 @@ class DuckDBEngine(Engine):
             timer.start()
         start = time.perf_counter()
         try:
+            if cancel.cancelled():   # the client gave up before this query started
+                raise EngineError(cancel.MESSAGE)
             cursor = self.con.execute(sql)
             columns = [d[0] for d in (cursor.description or [])]
             preview: list[dict[str, Any]] = []
@@ -323,6 +365,8 @@ class DuckDBEngine(Engine):
         except Exception as exc:
             if timed_out["hit"]:
                 raise EngineError(f"Stopped after {timeout_s:.0f}s (runtime limit).") from exc
+            if cancel.cancelled():
+                raise EngineError(cancel.MESSAGE) from exc
             raise EngineError(_clean_error(exc)) from exc
         finally:
             if timer:
@@ -330,6 +374,13 @@ class DuckDBEngine(Engine):
         elapsed = time.perf_counter() - start
         return ExecResult(columns=columns, preview=preview, rows=total, elapsed_s=elapsed,
                           bytes_processed=None, cost_usd=0.0, truncated=total > len(preview))
+
+    def query_column_types(self, sql: str) -> dict[str, str] | None:
+        try:
+            cursor = self.con.execute(f"SELECT * FROM ({sql}) AS gv_q LIMIT 0")
+            return {str(d[0]).lower(): str(d[1]) for d in (cursor.description or [])}
+        except Exception:  # the diff itself reports a query that does not run
+            return None
 
     def sample_clause(self, fraction: float, seed: int, method: str) -> str:
         from ..sampling import percent_text

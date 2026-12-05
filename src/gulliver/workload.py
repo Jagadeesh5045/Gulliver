@@ -135,12 +135,27 @@ def normalize(sql: str, dialect: str = "duckdb") -> str | None:
             return exp.var("?")
         return node
 
+    # A quoted identifier keeps its case: "Events" and "events" are different tables on Postgres and Snowflake.
+    # It is swapped for a marker while the rest of the text is lower-cased.
+    quoted: list[str] = []
+
+    def protect(node: exp.Expression) -> exp.Expression:
+        node = strip(node)
+        if isinstance(node, exp.Identifier) and node.args.get("quoted") and isinstance(node.this, str) \
+                and node.this != node.this.lower():
+            quoted.append(node.this)
+            return exp.Identifier(this=f"__gv_quoted_{len(quoted) - 1}__", quoted=True)
+        return node
+
     try:
-        tree = trees[0].transform(strip)
+        tree = trees[0].transform(protect)
         text = tree.sql(dialect=dialect, comments=False)
     except Exception:  # an odd construct sqlglot cannot regenerate: fall back to the text form
         return None
-    return " ".join(text.split()).lower()
+    text = " ".join(text.split()).lower()
+    for i, name in enumerate(quoted):
+        text = text.replace(f"__gv_quoted_{i}__", name)
+    return text
 
 
 def _text_shape(sql: str) -> str:
@@ -451,6 +466,15 @@ _FILE_COLUMNS = {
 
 def read_file(path: str, days: float) -> History:
     target = Path(path).expanduser()
+    if target.is_dir():
+        folder = path.rstrip("/\\") or path
+        example = f"{folder}/queries.csv"
+        raise SourceError(
+            _error(
+                f"{path} is a folder, not a file",
+                f"Give the path of a CSV or JSONL export, for example --file {example}.",
+            )
+        )
     if not target.is_file():
         raise SourceError(_error(f"File not found: {path}", "Give the path of a CSV or JSONL export."))
     try:
@@ -476,6 +500,7 @@ def read_file(path: str, days: float) -> History:
                                  "Use CSV with a header, or JSON lines, with at least a 'query' column.")) from None
     entries: list[Entry] = []
     skipped = 0
+    negative = 0
     for raw in rows:
         if not isinstance(raw, dict):
             skipped += 1
@@ -487,16 +512,26 @@ def read_file(path: str, days: float) -> History:
             skipped += 1
             continue
         try:
-            entries.append(Entry(sql=str(got["sql"]), calls=int(float(got["calls"])) if got["calls"] else 1,
-                                 bytes=_int(got["bytes"]), runtime_s=_float(got["runtime_s"]),
-                                 cost_usd=_float(got["cost_usd"]),
-                                 engine_hash=str(got["engine_hash"]) if got["engine_hash"] else None))
+            entry = Entry(sql=str(got["sql"]), calls=int(float(got["calls"])) if got["calls"] else 1,
+                          bytes=_int(got["bytes"]), runtime_s=_float(got["runtime_s"]),
+                          cost_usd=_float(got["cost_usd"]),
+                          engine_hash=str(got["engine_hash"]) if got["engine_hash"] else None)
         except (TypeError, ValueError, OverflowError):
             skipped += 1
+            continue
+        if any(v is not None and v < 0 for v in (entry.calls, entry.bytes, entry.runtime_s, entry.cost_usd)):
+            negative += 1   # a negative count or cost would be subtracted from the totals
+            continue
+        entries.append(entry)
     notes = [f"The file is taken to cover {days:g} day(s) (days); per-month numbers scale from that."]
     if skipped:
         notes.append(f"{skipped} row(s) skipped: no query text or numbers that do not parse.")
+    if negative:
+        notes.append(f"{negative} row(s) skipped: negative calls, bytes, runtime or cost.")
     if not entries and rows:
+        if negative and not skipped:
+            raise SourceError(_error(f"No usable rows in {path}: every row has a negative calls, bytes, runtime "
+                                     "or cost value.", "Export the numbers as zero or positive values."))
         raise SourceError(_error(f"No usable rows in {path}.", "The file needs a 'query' column (or sql)."))
     return History(entries, days, "from the file", notes)
 
@@ -672,7 +707,8 @@ def _resolve_source(source: str, path: str | None, engine_name: str) -> tuple[st
 
 def top(settings: Settings, source: str = "auto", connection: str | None = None, days: int = 7,
         limit: int = 20, analyze: int = 10, rank_by: str = "auto", path: str | None = None,
-        dialect: str | None = None, min_calls_per_day: float = 10.0, refresh_per_day: float = 1.0) -> dict[str, Any]:
+        dialect: str | None = None, min_calls_per_day: float = 10.0, refresh_per_day: float = 1.0,
+        indexes: bool = False) -> dict[str, Any]:
     """The most expensive repeated queries, with a priced, same-rows rewrite for the top ones."""
     if rank_by not in RANK_BY:
         return _error(f"rank_by must be one of {', '.join(RANK_BY)}")
@@ -724,7 +760,7 @@ def top(settings: Settings, source: str = "auto", connection: str | None = None,
             else:
                 history = read_snowflake_history(settings, conn.name, engine, int(days))
             result.update(_report(history, dialect, engine, limit, analyze, rank_by, min_calls_per_day,
-                                  refresh_per_day))
+                                  refresh_per_day, indexes=indexes))
     except SourceError as exc:
         return {**result, **exc.result}
     except Blocked as blocked:
@@ -737,7 +773,7 @@ def top(settings: Settings, source: str = "auto", connection: str | None = None,
 
 
 def _report(history: History, dialect: str, engine: Engine | None, limit: int, analyze: int, rank_by: str,
-            min_calls_per_day: float, refresh_per_day: float) -> dict[str, Any]:
+            min_calls_per_day: float, refresh_per_day: float, indexes: bool = False) -> dict[str, Any]:
     groups = group_entries(history.entries, dialect)
     if rank_by == "auto":
         rank_by = "cost" if any((g.cost_usd or 0) > 0 for g in groups) else "runtime"
@@ -773,6 +809,10 @@ def _report(history: History, dialect: str, engine: Engine | None, limit: int, a
             item["analysis"] = analyze_group(g, dialect, engine, factor)
         ranked.append(item)
     out["top"] = ranked
+    if indexes:
+        from . import indexadvisor
+
+        out["indexes"] = indexadvisor.for_top(ranked[: max(analyze, 0)], groups, dialect, engine, rank_by, factor)
     out["materialize"] = materialize_candidates(groups, dialect, window, min_calls_per_day, refresh_per_day)[:limit]
     fixed = {t["fingerprint"] for t in ranked if (t.get("analysis") or {}).get("fix")}
     for m in out["materialize"]:
@@ -874,6 +914,10 @@ def render_text(result: dict[str, Any]) -> str:
                      else f"saves ~{m.get('runtime_s_saved_per_month', 0):,.0f}s/month")
             lines.append(f"  {m['fingerprint']}  {m['calls_per_day']:g} calls/day  {saved}  "
                          f"{' '.join(m['sql'].split())[:60]}")
+    if result.get("indexes"):
+        from .indexadvisor import render_workload_text
+
+        lines += render_workload_text(result["indexes"])
     if totals.get("bytes"):
         lines += ["", f"scanned in total: {_fmt_bytes(totals['bytes'])}"]
     lines += ["", f"next: {result.get('next_step', '')}"]

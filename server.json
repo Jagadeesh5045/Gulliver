@@ -1,17 +1,17 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.laaielichter/gulliver",
-  "description": "Dress rehearsal for agent SQL: cost preflight, auto-fix, 1% sample runs, budget-gated execution.",
+  "description": "Dress rehearsal for agent SQL: cost preflight, auto-fix, 1% sample runs, budget gate, answer checks.",
   "repository": {
     "url": "https://github.com/laaielichter/Gulliver",
     "source": "github"
   },
-  "version": "0.4.0",
+  "version": "0.6.2",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "gulliver-mcp",
-      "version": "0.4.0",
+      "version": "0.6.2",
       "transport": {
         "type": "stdio"
       }

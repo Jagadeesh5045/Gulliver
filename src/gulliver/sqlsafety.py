@@ -135,6 +135,10 @@ def classify(sql: str, dialect: str = "duckdb", policy: SecurityPolicy | None = 
     return statement
 
 
+TOO_DEEP = ("The SQL is nested too deeply to parse (hundreds of nested parentheses or subqueries). "
+            "Flatten it, for example with CTEs, and try again.")
+
+
 def _classify(sql: str, dialect: str) -> Statement:
     text = _strip_trailing(sql)
     if not text:
@@ -144,6 +148,8 @@ def _classify(sql: str, dialect: str) -> Statement:
         trees = [t for t in sqlglot.parse(sql, read=dialect) if t is not None]
     except SqlglotError as exc:   # ParseError and TokenError (e.g. Postgres `IN ($1,$2)`, an open quote)
         return Statement(sql, dialect, "block", reason=parse_error_reason(exc, sql, dialect), parse_error=True)
+    except RecursionError:
+        return Statement(sql, dialect, "block", reason=TOO_DEEP, parse_error=True)
     if len(trees) != 1:
         return Statement(sql, dialect, "block", reason="Send exactly one statement at a time.")
     tree = trees[0]

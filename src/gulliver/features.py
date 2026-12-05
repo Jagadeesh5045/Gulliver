@@ -10,14 +10,16 @@
 
 from __future__ import annotations
 
+import dataclasses
 import difflib
 import json
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from . import anomaly as anomaly_mod
 from . import checks as checks_mod
-from . import diffing, guard, lineage, runaway
+from . import diffing, guard, identifiers, lineage, runaway
 from . import incremental as incr
 from .config import ConfigError, Connection, Settings
 from .core import UsageError, _engine, _error, _fmt_bytes, _fmt_usd, _gate, _store, _table_infos
@@ -98,7 +100,7 @@ class ModelsNotFoundError(FileNotFoundError):
         self.next_step = next_step
 
 
-def _models(models_dir: str | None, manifest: str | None) -> dict[str, lineage.Model]:
+def _models(models_dir: str | None, manifest: str | None, compiled: str | None = None) -> dict[str, lineage.Model]:
     if not models_dir and not manifest:
         raise ValueError("Give a models folder (--models) or a dbt manifest.json (--manifest).")
     if models_dir and Path(models_dir).is_file():
@@ -107,7 +109,7 @@ def _models(models_dir: str | None, manifest: str | None) -> dict[str, lineage.M
             "Give the folder that holds the .sql models, for example --models models/ "
             "(or pass --manifest path/to/manifest.json for dbt).",
         )
-    models = lineage.load_models(models_dir, manifest)
+    models = lineage.load_models(models_dir, manifest, compiled) if compiled else lineage.load_models(models_dir, manifest)
     if models_dir and not models:
         raise ModelsNotFoundError(
             f"No .sql files found in models folder: {models_dir}",
@@ -117,12 +119,15 @@ def _models(models_dir: str | None, manifest: str | None) -> dict[str, lineage.M
 
 
 def lineage_overview(models_dir: str | None = None, manifest: str | None = None,
-                     dialect: str = "duckdb") -> dict[str, Any]:
+                     dialect: str = "duckdb", fmt: str | None = None,
+                     namespace: str | None = None, compiled: str | None = None) -> dict[str, Any]:
     try:
-        models = _models(models_dir, manifest)
+        models = _models(models_dir, manifest, compiled)
     except (ValueError, FileNotFoundError, json.JSONDecodeError) as exc:
         return _error(str(exc), getattr(exc, "next_step", "Fix the problem above and try again."))
     graph = lineage.build(models, dialect)
+    if fmt in ("openlineage", "mermaid"):  # explicit export formats; the default result below is unchanged
+        return _lineage_export(models, graph, fmt, namespace)
     sources = sorted({t for m in models.values() for t in m.tables if t not in models})
     return {"status": "ok" if not graph["errors"] else "warn", "models": [m.summary() for m in models.values()],
             "sources": sources, "edges": graph["edges"], "cycles": graph["cycles"], "errors": graph["errors"],
@@ -130,9 +135,9 @@ def lineage_overview(models_dir: str | None = None, manifest: str | None = None,
 
 
 def impact(target: str, models_dir: str | None = None, manifest: str | None = None,
-           dialect: str = "duckdb") -> dict[str, Any]:
+           dialect: str = "duckdb", compiled: str | None = None) -> dict[str, Any]:
     try:
-        models = _models(models_dir, manifest)
+        models = _models(models_dir, manifest, compiled)
         table, column = lineage.parse_target(target)
     except (ValueError, FileNotFoundError, json.JSONDecodeError) as exc:
         return _error(str(exc), getattr(exc, "next_step", "Fix the problem above and try again."))
@@ -157,7 +162,7 @@ def impact(target: str, models_dir: str | None = None, manifest: str | None = No
         step = "Nothing downstream uses it in these models."
     if graph["errors"]:
         step += " Some models could not be parsed; see errors."
-    return {
+    out = {
         "status": status,
         "target": {"table": table, "column": None if column == "*" else column},
         "affected": result["affected"],
@@ -165,6 +170,50 @@ def impact(target: str, models_dir: str | None = None, manifest: str | None = No
         "errors": graph["errors"],
         "next_step": step,
     }
+    if manifest:
+        _add_exposures(out, manifest, table, table in models)
+    return out
+
+
+def _add_exposures(out: dict[str, Any], manifest: str, table: str, is_model: bool) -> None:
+    """dbt exposures (dashboards, ...) that read the target or a model it affects, with their owners."""
+    from . import exposures
+
+    try:
+        known = exposures.parse(exposures.read_manifest(manifest))
+    except (OSError, ValueError):
+        return
+    if not known:
+        return
+    below = [a["model"] for a in out["affected"]]
+    hit = exposures.reached(known, [*below, table]) if is_model else exposures.reached(known, below, [table])
+    out["exposures"] = hit["exposures"]
+    if hit["truncated"]:
+        out["exposures_total"] = hit["count"]
+    if hit["count"]:
+        out["status"] = "warn"
+        names = "; ".join(exposures.describe(x) for x in hit["exposures"][:3])
+        more = f" (+{hit['count'] - 3} more)" if hit["count"] > 3 else ""
+        out["next_step"] = (f"This reaches {hit['count']} exposure(s): {names}{more}. Tell their owners before "
+                            "the change. " + out["next_step"])
+
+
+def _lineage_export(models: dict[str, lineage.Model], graph: dict[str, Any], fmt: str,
+                    namespace: str | None) -> dict[str, Any]:
+    from . import lineage_export
+
+    try:
+        out = (lineage_export.openlineage(models, graph["order"], namespace) if fmt == "openlineage"
+               else lineage_export.mermaid(models))
+    except ValueError as exc:
+        return _error(str(exc), "Pass a namespace such as 'warehouse' or 'postgres://host:5432'.")
+    if fmt == "openlineage":
+        step = "Send each item of events to your OpenLineage backend (POST /api/v1/lineage)."
+    else:
+        step = "Paste mermaid into a ```mermaid block of a README or a PR comment."
+    if out["truncated"]:
+        step += " The export was cut to its size cap; export a sub-folder of the models for the rest."
+    return {"status": "ok" if not graph["errors"] else "warn", **out, "errors": graph["errors"], "next_step": step}
 
 
 # -- schema snapshot and drift -------------------------------------------------------------
@@ -261,14 +310,32 @@ def translate(settings: Settings | None, sql: str, target: str, source: str = "d
 
 
 # -- data diff -------------------------------------------------------------------------------
+def _type_differences(left: dict[str, str] | None, right: dict[str, str] | None,
+                      columns: list[str]) -> list[dict[str, str]]:
+    """Compared columns whose type differs between the sides (same engine only; [] when a side is unknown)."""
+    if not left or not right:
+        return []
+    return [{"column": c, "left": left[c], "right": right[c]} for c in columns
+            if c in left and c in right and left[c].upper() != right[c].upper()]
+
+
 def diff(settings: Settings, left_sql: str, right_sql: str, key: list[str], connection: str | None = None,
          right_connection: str | None = None, columns: list[str] | None = None,
-         buckets: int = diffing.DEFAULT_BUCKETS, max_keys: int = 20) -> dict[str, Any]:
+         buckets: int = diffing.DEFAULT_BUCKETS, max_keys: int = 20, values: int = 0,
+         profile: bool = False) -> dict[str, Any]:
+    if isinstance(values, bool) or not isinstance(values, int) or not 0 <= values <= diffing.MAX_VALUE_KEYS:
+        return _error(f"values must be a whole number from 0 to {diffing.MAX_VALUE_KEYS}.",
+                      "Pass values=5 (--values 5) to see left vs right values for 5 changed keys.")
     if not key:
         return _error("Give the key column(s) that identify a row, e.g. key=['order_id'].",
                       "Pass the column(s) that identify a row, for example --key order_id.")
-    left_sql = _as_query(left_sql.strip().rstrip(";"))
-    right_sql = _as_query(right_sql.strip().rstrip(";"))
+    try:
+        left_dialect = dialect_for(settings.connection(connection).engine)
+        right_dialect = dialect_for(settings.connection(right_connection or connection).engine)
+    except ConfigError as exc:
+        return _error(str(exc))
+    left_sql = _as_query(left_sql.strip().rstrip(";"), left_dialect)
+    right_sql = _as_query(right_sql.strip().rstrip(";"), right_dialect)
     store = _store(settings)
     result: dict[str, Any] = {"action": "diff", "key": key}
     try:
@@ -293,6 +360,16 @@ def diff(settings: Settings, left_sql: str, right_sql: str, key: list[str], conn
             only_l, only_r = sorted(set(lcols) - set(rcols)), sorted(set(rcols) - set(lcols))
             if only_l or only_r:
                 result["column_differences"] = {"only_in_left": only_l, "only_in_right": only_r}
+            if lconn.engine == rconn.engine:
+                type_differences = _type_differences(left.query_column_types(left_sql),
+                                                     right.query_column_types(right_sql), compare_cols)
+                if type_differences:
+                    result["type_differences"] = type_differences
+                    result["notes"] = [
+                        "Values are compared as text, so 1 and '1' (or true and 'true') count as equal. The "
+                        "column type differs in: "
+                        + ", ".join(f"{d['column']} ({d['left']} vs {d['right']})" for d in type_differences[:10])
+                        + (" ..." if len(type_differences) > 10 else "") + "."]
             if lconn.engine != rconn.engine:
                 result["notes"] = ["Cross-engine diff compares values as text; numbers and timestamps may be "
                                    "formatted differently. Cast or round them in both queries if they show up "
@@ -308,6 +385,18 @@ def diff(settings: Settings, left_sql: str, right_sql: str, key: list[str], conn
             if not summary["buckets_different"]:
                 result.update(status="ok", identical=True, cost_usd=round(cost, 6),
                               next_step="Identical: same keys and same values in the compared columns.")
+                if (only_l or only_r) and not columns:
+                    # the caller did not pick the columns, so a column that exists on one side only is a difference
+                    extra = "; ".join(f"only in {side}: {', '.join(names[:10])}{' ...' if len(names) > 10 else ''}"
+                                      for side, names in (("left", only_l), ("right", only_r)) if names)
+                    result.update(status="warn", identical=False, shared_columns_identical=True,
+                                  next_step=f"Not identical: the column sets differ ({extra}). The rows match in "
+                                            "the columns both sides have. Make the columns equal, or pass "
+                                            "`columns` to compare only the ones you mean.")
+                elif result.get("type_differences"):
+                    result.update(status="warn",
+                                  next_step="Same keys and same values as text, but column types differ (see "
+                                            "type_differences). Cast the columns if the type must match.")
             else:
                 differing = summary["buckets_different"]
                 row_budget = 20_000
@@ -330,7 +419,15 @@ def diff(settings: Settings, left_sql: str, right_sql: str, key: list[str], conn
                     left, left_sql, key, compare_cols, modulus, chosen, row_budget + 1), "diff", preview_rows=row_budget + 1)
                 rk = _gated_run(settings, rconn.name, right, diffing.keys_sql(
                     right, right_sql, key, compare_cols, modulus, chosen, row_budget + 1), "diff", preview_rows=row_budget + 1)
-                details = diffing.compare_keys(lk["rows"], rk["rows"], max_keys, columns=compare_cols)
+                # value samples (opt-in): two more gated queries, rows through the result guard
+                from .diff_values import DiffValues
+
+                value_run = DiffValues(settings, (lconn, left, left_sql), (rconn, right, right_sql), key)
+                details = diffing.compare_keys(lk["rows"], rk["rows"], max_keys, columns=compare_cols,
+                                               fetch_values=value_run.fetch if values else None,
+                                               value_keys_max=values)
+                cost += value_run.cost
+                value_run.report(result, details, values)
                 cost += (lk["cost_usd"] or 0) + (rk["cost_usd"] or 0)
                 notes = result.get("notes", [])
                 if not complete and details.get("changed", {}).get("count", 0) > 0:
@@ -358,6 +455,14 @@ def diff(settings: Settings, left_sql: str, right_sql: str, key: list[str], conn
                                             "Counts above cover a sample of the differing rows; left_rows and "
                                             "right_rows are the full totals.")
                                          + " Inspect the sample keys."))
+                value_run.finish(result)
+            if profile:   # column profiles of both sides (one more gated statement each), compared
+                from . import profile as profile_mod
+
+                result["profile"] = profile_mod.diff_profiles(
+                    settings, (lconn, left, left_sql), (rconn, right, right_sql), compare_cols)
+                result["cost_usd"] = round(result["cost_usd"] + (result["profile"].get("cost_usd") or 0), 6)
+                result["next_step"] += " " + profile_mod.diff_next_step(result["profile"])
     except Blocked as blocked:
         return {**result, **blocked.result}
     except (EngineError, ConfigError) as exc:
@@ -370,12 +475,20 @@ def diff(settings: Settings, left_sql: str, right_sql: str, key: list[str], conn
     return result
 
 
-def _as_query(text: str) -> str:
-    """A bare table name becomes SELECT * FROM it."""
+def _simple_name(text: str) -> bool:
+    return bool(text) and all(ch.isalnum() or ch in "._`\"[]-" for ch in text)
+
+
+def _as_query(text: str, dialect: str = "duckdb") -> str:
+    """A table name becomes SELECT * FROM it, quoted where the name needs it (`my table`, `"order"`)."""
     stripped = text.strip()
-    if stripped and all(ch.isalnum() or ch in "._`\"[]-" for ch in stripped):
+    table = identifiers.table_sql(stripped, dialect)
+    if table is not None:
+        return f"SELECT * FROM {table}"
+    if _simple_name(stripped):
         return f"SELECT * FROM {stripped}"
     return stripped
+
 
 
 # -- incremental advisor -------------------------------------------------------------------------
@@ -582,9 +695,13 @@ def check(settings: Settings, target: str, connection: str | None = None, where:
           ranges: list[str] | None = None, fresh: list[str] | None = None, min_rows: int | None = None,
           max_change_pct: float | None = None, samples: int = 0, name: str | None = None,
           spec: checks_mod.CheckSpec | None = None,
-          max_null: list[str] | None = None, relationships: list[str] | None = None) -> dict[str, Any]:
+          max_null: list[str] | None = None, relationships: list[str] | None = None,
+          anomaly: bool | None = None) -> dict[str, Any]:
     if isinstance(samples, bool) or not isinstance(samples, int) or not 0 <= samples <= 20:
         return _error("samples must be an integer from 0 to 20.")
+    if anomaly is not None and not isinstance(anomaly, bool):
+        return _error("anomaly must be true or false.")
+    anomaly_config = anomaly_mod.AnomalyConfig()
     base_spec = spec
     if name is not None:
         if name not in settings.checks:
@@ -598,6 +715,7 @@ def check(settings: Settings, target: str, connection: str | None = None, where:
         if samples == 0:
             samples = cfg.samples
         base_spec = cfg.spec
+        anomaly_config = cfg.anomaly
     elif target in settings.checks and base_spec is None:
         cfg = settings.checks[target]
         name = target
@@ -608,6 +726,7 @@ def check(settings: Settings, target: str, connection: str | None = None, where:
         if samples == 0:
             samples = cfg.samples
         base_spec = cfg.spec
+        anomaly_config = cfg.anomaly
     try:
         cli_spec = checks_mod.parse_spec(unique, not_null, accepted, ranges, fresh, min_rows, max_change_pct,
                                          max_null, relationships)
@@ -618,19 +737,25 @@ def check(settings: Settings, target: str, connection: str | None = None, where:
     spec = checks_mod.merge_specs(base_spec, cli_spec) if base_spec is not None else cli_spec
     store = _store(settings)
     source = target.strip().rstrip(";")
-    if not all(ch.isalnum() or ch in "._`\"[]-" for ch in source):
-        source = f"({_as_query(source)}) AS gv_src"
     try:
-        conn_name = settings.connection(connection).name
+        check_conn = settings.connection(connection)
     except ConfigError as exc:
         return _error(str(exc))
-    history_key = sql_fingerprint(f"{conn_name}|{source}|{where or ''}")
+    conn_name = check_conn.name
+    # the history key keeps the spelling it always had, so earlier row counts are still found
+    history_source = source if _simple_name(source) else f"({source}) AS gv_src"
+    table = identifiers.table_sql(source, dialect_for(check_conn.engine))
+    if table is not None:
+        source = table
+    elif not _simple_name(source):
+        source = f"({source}) AS gv_src"
+    history_key = sql_fingerprint(f"{conn_name}|{history_source}|{where or ''}")
     history_path = store.root / "checks" / f"{history_key}.json"
     read_path = history_path
     if connection is None and not history_path.is_file():
         # A history written before the key used the resolved name spells the
         # omitted connection as None; keep reading it and migrate on this run.
-        legacy_key = sql_fingerprint(f"None|{source}|{where or ''}")
+        legacy_key = sql_fingerprint(f"None|{history_source}|{where or ''}")
         legacy_path = store.root / "checks" / f"{legacy_key}.json"
         if legacy_path.is_file():
             read_path = legacy_path
@@ -649,9 +774,21 @@ def check(settings: Settings, target: str, connection: str | None = None, where:
         return {**result, **blocked.result}
     except (EngineError, ConfigError) as exc:
         return _error(str(exc))
-    failed = [o for o in outcomes if not o.get("passed")]
     store._ensure()
     history_path.parent.mkdir(parents=True, exist_ok=True)
+    # Anomaly history: every run is recorded; values are judged only when anomaly checks are on.
+    if anomaly is not None:
+        anomaly_config = dataclasses.replace(anomaly_config, enabled=anomaly)
+    runs_path = history_path.with_name(f"{history_key}.history.json")
+    earlier_runs = anomaly_mod.load(runs_path)
+    measured = anomaly_mod.metrics_from(outcomes)
+    if anomaly_config.enabled:
+        outcomes.extend(anomaly_mod.detect(earlier_runs, measured, anomaly_config))
+        result["anomaly"] = {"runs": min(len(earlier_runs), anomaly_config.history),
+                             "min_runs": anomaly_config.min_runs, "sensitivity": anomaly_config.sensitivity}
+    anomaly_mod.save(runs_path, earlier_runs, measured, iso(now_utc()),
+                     max(anomaly_config.history, anomaly_mod.DEFAULT_HISTORY))
+    failed = [o for o in outcomes if not o.get("passed")]
     history_path.write_text(json.dumps({"rows": int(row.get("gv_rows") or 0), "at": iso(now_utc())}))
     costs = [r["cost_usd"] for r in [res, *sample_runs]]
     scans = [r["bytes"] for r in [res, *sample_runs]]
@@ -670,7 +807,7 @@ def check(settings: Settings, target: str, connection: str | None = None, where:
                        f"{o['check']}" + (f" on {o['column']}" if o.get("column") else "") for o in failed)
                    + ". Fix the data or the pipeline before using it."),
     )
-    if spec.is_empty():
+    if spec.is_empty() and not anomaly_config.enabled:
         result.update(checks_requested=0, next_step=(
             "No checks were requested, so only the row count was recorded. "
             "Add --unique, --not-null, --accepted, --range, --fresh, --relationship, --min-rows or --max-change."))
